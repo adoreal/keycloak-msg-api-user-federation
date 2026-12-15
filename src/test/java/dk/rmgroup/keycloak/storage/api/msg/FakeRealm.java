@@ -201,7 +201,10 @@ class FakeRealm {
           if (reads.incrementAndGet() == 1) {
             afterFirstRead.run();
           }
-          return unreadable && !local ? Stream.empty() : staged.keySet().stream().map(id -> user(id, staged, touched));
+          boolean services = !"false".equals(((Map<?, ?>) i.getArgument(1)).get(UserModel.INCLUDE_SERVICE_ACCOUNT));
+          return unreadable && !local ? Stream.empty() : staged.keySet().stream()
+              .filter(id -> services || !staged.get(id).containsKey("ServiceAccountClientLink"))
+              .map(id -> user(id, staged, touched));
         case "getUserById":
           return staged.get(i.getArgument(1)) == null ? null : user(i.getArgument(1), staged, touched);
         case "getUserByUsername":

@@ -24,8 +24,9 @@ import com.google.common.base.Strings;
 /** What one sync does to the users of the realm, decided from one read of them before the first write. */
 final class SyncPlan {
 
-  /** A user of the realm. Linked means that this provider manages it. */
-  record RealmUser(String id, String username, String email, String objectId, boolean enabled, boolean linked) {
+  /** A user of the realm. Linked means that this provider manages it, linkedElsewhere that another one does. */
+  record RealmUser(String id, String username, String email, String objectId, boolean enabled, boolean linked,
+      boolean linkedElsewhere) {
   }
 
   /** A person, the user they are (null for a new one), and why they may not be imported (null when they may). */
@@ -62,6 +63,8 @@ final class SyncPlan {
   final List<Match> matches = new ArrayList<>();
   /** Linked users whom the answer is missing, enabled or not. */
   final List<RealmUser> missing;
+  /** Enabled linked users with the object id of a disabled account that is not imported. They are only disabled. */
+  final List<RealmUser> accountOff = new ArrayList<>();
   private final boolean emptyAnswer;
   private final int total;
   private final int number;
@@ -90,6 +93,10 @@ final class SyncPlan {
         return;
       }
       String refusal = getRefusal(person, candidates, claims, takeoverDomains);
+      if (refusal != null && hasId(person) && !person.getAccountEnabled()) {
+        candidates.stream().filter(u -> u.linked() && u.enabled() && hasId(u) && mayBe(person, u))
+            .forEach(accountOff::add);
+      }
       matches.add(new Match(person, user, refusal));
       if (user != null && refusal == null) {
         accepted.put(user, person);
@@ -104,9 +111,10 @@ final class SyncPlan {
     // A removal deletes a user that is already disabled too, so it counts as well.
     List<RealmUser> managed = users.stream().filter(u -> removeMissingUsers && leavers.contains(u)
         || u.enabled() && (u.linked()
-        || claims.getOrDefault(u, List.of()).stream().anyMatch(p -> isTakeoverAllowed(p, takeoverDomains))))
+        || claims.getOrDefault(u, List.of()).stream().anyMatch(p -> isTakeoverAllowed(p, u, takeoverDomains))))
         .collect(Collectors.toList());
     emptyAnswer = people.isEmpty();
+    leavers.addAll(accountOff);
     total = managed.size();
     number = (int) managed.stream()
         .filter(u -> leavers.contains(u) || accepted.containsKey(u) && !accepted.get(u).getAccountEnabled()).count();
@@ -133,7 +141,10 @@ final class SyncPlan {
     if (claims.get(user).stream().filter(p -> mayBe(p, user)).count() > 1) {
       return "another person matches the same user";
     }
-    if (!user.linked() && !isTakeoverAllowed(person, takeoverDomains)) {
+    if (user.linkedElsewhere()) {
+      return "the user that matches is linked to another provider";
+    }
+    if (!user.linked() && !isTakeoverAllowed(person, user, takeoverDomains)) {
       return "the user that matches is not linked to this provider, and no takeover domain allows it";
     }
     return null;
@@ -160,9 +171,12 @@ final class SyncPlan {
     return Strings.nullToEmpty(value).toLowerCase(Locale.ROOT);
   }
 
-  private static boolean isTakeoverAllowed(MsgApiUser person, List<String> domains) {
-    return domains.stream().anyMatch(d -> key(person.getUserPrincipalName()).endsWith("@" + d)
-        || key(person.getMail()).endsWith("@" + d));
+  /** A name or email that matches has to be on a domain. For a match by object id, either one of the user may be. */
+  private static boolean isTakeoverAllowed(MsgApiUser person, RealmUser user, List<String> domains) {
+    boolean byUsername = hasId(user) || key(user.username()).equals(key(person.getUserPrincipalName()));
+    boolean byEmail = hasId(user) || key(user.email()).equals(key(person.getMail()));
+    return !user.linkedElsewhere() && domains.stream().anyMatch(d ->
+        byUsername && key(user.username()).endsWith("@" + d) || byEmail && key(user.email()).endsWith("@" + d));
   }
 
   /** Why this sync may not write anything, with numbers and no names. Null when it may. */

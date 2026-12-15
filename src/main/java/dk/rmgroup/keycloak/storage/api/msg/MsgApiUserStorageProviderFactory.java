@@ -22,6 +22,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -636,7 +637,8 @@ public class MsgApiUserStorageProviderFactory
       return UserStoragePrivateUtil.userLocalStorage(session)
           .searchForUserStream(realm, Map.of(UserModel.INCLUDE_SERVICE_ACCOUNT, "false"), null, null)
           .map(u -> new RealmUser(u.getId(), u.getUsername(), u.getEmail(), u.getFirstAttribute(ATTRIBUTE_OBJECT_ID),
-              u.isEnabled(), fedId.equals(u.getFederationLink())))
+              u.isEnabled(), fedId.equals(u.getFederationLink()),
+              !Strings.isNullOrEmpty(u.getFederationLink()) && !fedId.equals(u.getFederationLink())))
           .collect(Collectors.toList());
     });
   }
@@ -648,9 +650,11 @@ public class MsgApiUserStorageProviderFactory
 
     final MsgSynchronizationResult syncResult = new MsgSynchronizationResult();
 
-    for (final RealmUser user : plan.missing) {
+    final List<RealmUser> leavers = new ArrayList<>(plan.missing);
+    leavers.addAll(plan.accountOff);
+    for (final RealmUser user : leavers) {
       try {
-        if (removeMissingUsers) {
+        if (removeMissingUsers && !plan.accountOff.contains(user)) {
           KeycloakModelUtils.runJobInTransaction(sessionFactory, (KeycloakSession session) -> {
             RealmModel realm = session.realms().getRealm(realmId);
             session.getContext().setRealm(realm);
@@ -693,8 +697,9 @@ public class MsgApiUserStorageProviderFactory
   }
 
   /**
-   * Does what the plan says for one person. The disable has its own transaction, before the other changes: a name or
-   * an email that another user has makes the second transaction fail, also at its commit, and the disable stays.
+   * Does what the plan says for one person. A user of the realm is changed in three transactions: the disable, then
+   * the link, the object id and the groups, then the rest. A name or an email that another user has makes the last
+   * one fail, also at its commit, and the others stay. A new user is written in one transaction or not at all.
    */
   private void importMatch(KeycloakSessionFactory sessionFactory, String realmId, ComponentModel fedModel,
       SyncPlan.Match match, GroupMapConfig groupMapConfig, boolean doNotOverrideMobileWithEmpty,
@@ -716,10 +721,13 @@ public class MsgApiUserStorageProviderFactory
       if (user != null && !apiUser.getAccountEnabled()) {
         changed = disableUser(sessionFactory, realmId, user.id());
       }
-      changed |= KeycloakModelUtils.runJobInTransactionWithResult(sessionFactory, (KeycloakSession session) ->
-          importApiUser(session, realmId, fedModel, match, groupMapConfig, doNotOverrideMobileWithEmpty));
+      changed |= writeUser(sessionFactory, realmId, match, u -> linkUser(u, apiUser, fedModel, groupMapConfig)
+          | (user == null && updateUser(u, apiUser, doNotOverrideMobileWithEmpty)));
       if (user == null) {
         syncResult.increaseAdded();
+      } else {
+        changed |= writeUser(sessionFactory, realmId, match,
+            u -> updateUser(u, apiUser, doNotOverrideMobileWithEmpty));
       }
     } catch (Exception e) {
       logger.errorf(e, "Failed during import of user '%s' from Microsoft Graph API",
@@ -736,42 +744,53 @@ public class MsgApiUserStorageProviderFactory
     }
   }
 
-  /** Writes one person in the transaction of the session, to the user that the plan gives. Says if that changed it. */
-  private static boolean importApiUser(KeycloakSession session, String realmId, ComponentModel fedModel,
-      SyncPlan.Match match, GroupMapConfig groupMapConfig, boolean doNotOverrideMobileWithEmpty) {
-    final MsgApiUser apiUser = match.person();
-    final String fedId = fedModel.getId();
-    RealmModel realm = session.realms().getRealm(realmId);
-    session.getContext().setRealm(realm);
-
-    UserModel importedUser = match.user() == null ? session.users().addUser(realm, apiUser.getMail())
-        : session.users().getUserById(realm, match.user().id());
-    if (importedUser == null) {
-      throw new IllegalStateException("The user was removed during the synchronization");
-    }
-
-    boolean attributesChanged = !apiUserEqualsLocalUser(apiUser, importedUser, fedId, doNotOverrideMobileWithEmpty);
-
-    if (attributesChanged) {
-      importedUser.setFederationLink(fedId);
-      importedUser.setSingleAttribute(ATTRIBUTE_OBJECT_ID, apiUser.getId());
-      // The username follows the email, so an old address never leads to this user.
-      importedUser.setUsername(apiUser.getMail());
-      importedUser.setEmail(apiUser.getMail());
-      importedUser.setEmailVerified(true);
-      importedUser.setFirstName(apiUser.getGivenName());
-      importedUser.setLastName(apiUser.getSurname());
-      String mobilePhone = apiUser.getMobilePhone();
-      if (!Strings.isNullOrEmpty(mobilePhone) || !doNotOverrideMobileWithEmpty) {
-        importedUser.setSingleAttribute("mobile", mobilePhone);
+  /** Runs one write in a transaction, on the user that the plan gives or on a new one. Says if it changed the user. */
+  private static boolean writeUser(KeycloakSessionFactory sessionFactory, String realmId, SyncPlan.Match match,
+      Predicate<UserModel> write) {
+    return KeycloakModelUtils.runJobInTransactionWithResult(sessionFactory, (KeycloakSession session) -> {
+      RealmModel realm = session.realms().getRealm(realmId);
+      session.getContext().setRealm(realm);
+      UserModel user = match.user() == null ? session.users().addUser(realm, match.person().getMail())
+          : session.users().getUserById(realm, match.user().id());
+      if (user == null) {
+        throw new IllegalStateException("The user was removed during the synchronization");
       }
-      importedUser.setEnabled(apiUser.getAccountEnabled());
+      return write.test(user);
+    });
+  }
+
+  private static boolean linkUser(UserModel user, MsgApiUser apiUser, ComponentModel fedModel,
+      GroupMapConfig groupMapConfig) {
+    boolean linked = fedModel.getId().equals(user.getFederationLink())
+        && apiUser.getId().equalsIgnoreCase(user.getFirstAttribute(ATTRIBUTE_OBJECT_ID));
+    if (!linked) {
+      user.setFederationLink(fedModel.getId());
+      user.setSingleAttribute(ATTRIBUTE_OBJECT_ID, apiUser.getId());
+      // updateUser writes nothing when the user equals the person, so the email is marked here.
+      if (apiUser.getMail().equalsIgnoreCase(user.getEmail())) {
+        user.setEmailVerified(true);
+      }
     }
+    return updateGroups(user, apiUser, groupMapConfig, fedModel.get(CONFIG_KEY_ONLY_USE_GROUPS_IN_GROUP_MAP, false))
+        || !linked;
+  }
 
-    boolean groupsChanged = updateGroups(importedUser, apiUser, groupMapConfig,
-        fedModel.get(CONFIG_KEY_ONLY_USE_GROUPS_IN_GROUP_MAP, false));
-
-    return attributesChanged || groupsChanged;
+  private static boolean updateUser(UserModel user, MsgApiUser apiUser, boolean doNotOverrideMobileWithEmpty) {
+    if (apiUserEqualsLocalUser(apiUser, user, doNotOverrideMobileWithEmpty)) {
+      return false;
+    }
+    // The username follows the email, so an old address never leads to this user.
+    user.setUsername(apiUser.getMail());
+    user.setEmail(apiUser.getMail());
+    user.setEmailVerified(true);
+    user.setFirstName(apiUser.getGivenName());
+    user.setLastName(apiUser.getSurname());
+    String mobilePhone = apiUser.getMobilePhone();
+    if (!Strings.isNullOrEmpty(mobilePhone) || !doNotOverrideMobileWithEmpty) {
+      user.setSingleAttribute("mobile", mobilePhone);
+    }
+    user.setEnabled(apiUser.getAccountEnabled());
+    return true;
   }
 
   private static boolean updateGroups(UserModel importedUser, MsgApiUser apiUser, GroupMapConfig groupMapConfig,
@@ -875,11 +894,9 @@ public class MsgApiUserStorageProviderFactory
     });
   }
 
-  private static boolean apiUserEqualsLocalUser(MsgApiUser apiUser, UserModel localUser, String fedId,
+  private static boolean apiUserEqualsLocalUser(MsgApiUser apiUser, UserModel localUser,
       boolean doNotOverrideMobileWithEmpty) {
-    return fedId.equals(localUser.getFederationLink()) &&
-        apiUser.getId().equalsIgnoreCase(localUser.getFirstAttribute(ATTRIBUTE_OBJECT_ID)) &&
-        apiUser.getMail().equalsIgnoreCase(localUser.getUsername()) &&
+    return apiUser.getMail().equalsIgnoreCase(localUser.getUsername()) &&
         apiUser.getMail().equalsIgnoreCase(localUser.getEmail()) &&
         equalText(apiUser.getGivenName(), localUser.getFirstName()) &&
         equalText(apiUser.getSurname(), localUser.getLastName()) &&

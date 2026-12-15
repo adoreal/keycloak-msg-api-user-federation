@@ -15,8 +15,6 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Function;
-import java.util.stream.Collectors;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.junit.Test;
@@ -96,6 +94,7 @@ public class UserMatchingTest {
     realm.answer.add(person("ann", true));
     assertEquals(1, realm.sync().getUpdated());
     assertEquals(LINK, realm.users.get("ann").get("FederationLink"));
+    assertEquals(true, realm.users.get("ann").get("EmailVerified"));
   }
 
   @Test
@@ -286,7 +285,7 @@ public class UserMatchingTest {
   private SyncPlan plan(List<MsgApiUser> people) {
     return new SyncPlan(people, realm.users.entrySet().stream().map(e -> new SyncPlan.RealmUser(e.getKey(),
         (String) e.getValue().get("Username"), (String) e.getValue().get("Email"), (String) e.getValue().get(OBJECT_ID),
-        (Boolean) e.getValue().get("Enabled"), e.getValue().get("FederationLink") != null)).toList(),
+        (Boolean) e.getValue().get("Enabled"), e.getValue().get("FederationLink") != null, false)).toList(),
         List.of("example.com"), false);
   }
 
@@ -351,19 +350,98 @@ public class UserMatchingTest {
     assertEquals(List.of(), realm.writes);
   }
 
+  /** The username or email that matches is on a listed domain. Another address of the person does not count. */
   @Test
-  public void takeover_domain_ignores_case_and_accepts_either() {
-    Function<String, MsgApiUser> signIn = upn -> new MsgApiUser("id-ann", upn, mail("ann"), "ann", "Test", "", true);
-    Map<MsgApiUser, String> domains = Map.of(signIn.apply("ann@other.test"), "EXAMPLE.com",
-        signIn.apply("Ann@Other.test"), " Other.Test", signIn.apply("ann@third.test"), "other.test");
-    Map<String, Integer> failures = domains.entrySet().stream().collect(Collectors.toMap(Map.Entry::getValue, e -> {
+  public void takeover_needs_a_listed_domain_on_the_value_that_matches() {
+    String[][] cases = { { "Ann@Other.test", "x@x.test", " Other.Test", "0" }, { "x", "ann@example.com", "EXAMPLE.com", "0" },
+        { "x@other.test", "ann@example.com", "other.test", "1" },
+        { "ann@other.test", "x@example.com", "example.com", "1" },
+        { "ann@other.test", "ann@example.com", "example.com", "0" }, { "ann@other.test", null, "third.test", "1" } };
+    for (String[] c : cases) {
       realm = new FakeRealm();
       userWithoutId("ann", true, null);
-      realm.config.put("allowUpdateUpnDomains", e.getValue());
-      realm.answer.add(e.getKey());
-      return realm.sync().getFailed();
-    }));
-    assertEquals(Map.of("EXAMPLE.com", 0, " Other.Test", 0, "other.test", 1), failures);
+      realm.users.get("ann").put("Username", c[0]);
+      realm.users.get("ann").put("Email", c[1]);
+      realm.config.put("allowUpdateUpnDomains", c[2]);
+      sync(Integer.parseInt(c[3]), new MsgApiUser("id-ann", "ann@other.test", mail("ann"), "ann", "Test", "", true));
+      assertEquals(c[3].equals("0") ? LINK : null, realm.users.get("ann").get("FederationLink"));
+    }
+  }
+
+  @Test
+  public void takeover_by_id_needs_an_address_of_the_user_on_a_listed_domain() {
+    for (String domain : List.of("example.com", "other.test")) {
+      realm = new FakeRealm();
+      userWithoutId("old", true, null);
+      realm.users.get("old").put(OBJECT_ID, "id-ann");
+      realm.config.put("allowUpdateUpnDomains", domain);
+      sync(domain.equals("example.com") ? 0 : 1, new MsgApiUser("id-ann", "a@other.test", mail("ann"), "a", "T", "", true));
+    }
+  }
+
+  @Test
+  public void user_of_another_provider_is_never_taken_over() {
+    for (String name : List.of("ann", "x")) {
+      realm = new FakeRealm();
+      userWithoutId("ann", true, "another-entry");
+      realm.config.put("allowUpdateUpnDomains", "example.com");
+      sync(1, person("id-ann", name, "ann", false));
+      assertEquals(List.of(), realm.writes);
+      realm.user("gone", true, LINK);
+      realm.config.put("disableLimitPercent", "0");
+      realm.config.put("disableLimitFloor", "0");
+      realm.sync();
+      assertTrue(realm.lastEvent("sync-error").contains(" 1 of 1 "));
+    }
+  }
+
+  /** Two linked users and a local one have the id. The person is refused, and the linked ones follow the account. */
+  @Test
+  public void every_linked_user_with_the_id_of_a_disabled_account_is_disabled() {
+    for (String name : List.of("ann", "copy", "local")) {
+      realm.user(name, true, name.equals("local") ? null : LINK);
+      realm.users.get(name).put(OBJECT_ID, "id-ann");
+    }
+    sync(1, person("id-ann", "smith", "smith", true));
+    assertEquals(List.of(), realm.writes);
+    realm.config.put("removeMissingUsers", "true");
+    realm.config.put("disableLimitPercent", "0");
+    realm.config.put("disableLimitFloor", "1");
+    realm.answer.set(0, person("id-ann", "smith", "smith", false));
+    assertEquals(1, realm.sync().getFailed());
+    assertTrue(realm.lastEvent("sync-error").contains("2 of 2 users"));
+    realm.config.put("disableLimitFloor", "2");
+    sync(1, person("id-ann", "smith", "smith", false));
+    assertEquals(List.of("ann.Enabled", "copy.Enabled"), realm.writes);
+    assertEquals(List.of("ann", "copy"), realm.signedOut);
+  }
+
+  @Test
+  public void clash_keeps_the_id_the_link_and_the_groups() {
+    realm.config.put("groupMap", "{\"Staff\": \"/staff\", \"Admins\": \"/admins\"}");
+    userWithoutId("ann", true, LINK);
+    realm.users.get("ann").put("Groups", Set.of("admins"));
+    realm.user("bob", true, null);
+    MsgApiUser ann = person("id-ann", "ann", "bob", true);
+    ann.addGroup("Staff");
+    sync(1, ann);
+    assertUser("ann", "ann", "id-ann", true);
+  }
+
+  @Test
+  public void new_person_whose_username_is_taken_does_not_stop_the_others() {
+    realm.user("bob", true, null);
+    realm.users.get("bob").put("Email", mail("other"));
+    sync(1, person("id-ann", "ann", "bob", true), person("new", true));
+    assertEquals(Set.of("bob", "new " + mail("new")), realm.users.keySet());
+  }
+
+  @Test
+  public void service_accounts_are_not_read() {
+    realm.user("service", true, LINK);
+    realm.users.get("service").put("ServiceAccountClientLink", "client");
+    sync(0, person("ann", true));
+    assertTrue(realm.enabled("service"));
   }
 
   @Test
@@ -372,6 +450,7 @@ public class UserMatchingTest {
     Map<String, Object> user = realm.users.get("new " + mail("ann"));
     assertEquals(mail("ann"), user.get("Username"));
     assertEquals("id-ann", user.get(OBJECT_ID));
+    assertEquals(true, user.get("EmailVerified"));
   }
 
   /** A row with no id keeps the user it names from being disabled, and changes nothing else. */

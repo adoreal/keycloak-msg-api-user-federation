@@ -42,12 +42,16 @@ These rules have no option:
   with no stored id is matched by username with the sign-in name, then by email. The username follows the Microsoft
   email. The `sync-finished` event holds the number of linked users with no stored id.
 - **An unsafe match is refused and counted as one failure.** That is a user with the id of another person, a user that
-  two people match, a disabled user with no stored id, or a person with no id. To let a person back in to a disabled
-  user with no stored id, first check that the user belongs to the same person, and then enable it by hand. The next
-  sync stores the id.
+  two people match, two users with one id, a user of another provider, a disabled user with no stored id, or a person
+  with no id. When the account of a refused person is off, each linked user with its id is disabled. To let a person
+  back in to a disabled user with no stored id, first check that the user belongs to the same person, and then enable
+  it by hand. The next sync stores the id.
+- **A username or email that another user has does not stop a disable.** The person counts as one failure. The
+  disable, the stored id and the groups are written first, and they stay. The names, the phone number and a new enable
+  wait until the address is free.
 
-`allowUpdateUpnDomains` lets the sync take over a user that is not linked to it. The sign-in name or the email can be on
-a listed domain. Before the first sync, know that:
+`allowUpdateUpnDomains` lets the sync take over a user that is not linked to it. The username or the email that matches
+must itself be on a listed domain. Before the first sync, know that:
 
 - The first sync renames each user whose username is not the Microsoft email.
 - Only administrators may write `microsoftObjectId`. Declare it in the user profile with edit permission for `admin` only.

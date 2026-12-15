@@ -157,7 +157,8 @@ class FakeRealm {
       return RETURNS_DEFAULTS.answer(i);
     });
     GroupProvider groups = mock(GroupProvider.class);
-    when(groups.getGroupByName(any(), any(), any())).thenAnswer(i -> group(i.getArgument(2)));
+    when(groups.getGroupByName(any(), any(), any())).thenAnswer(
+        i -> i.getArgument(2).equals("not-in-the-realm") ? null : group(i.getArgument(2)));
     when(session.groups()).thenReturn(groups);
     KeycloakContext context = mock(KeycloakContext.class);
     when(session.getTransactionManager()).thenReturn(transaction);

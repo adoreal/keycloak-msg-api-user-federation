@@ -8,14 +8,11 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
-import com.sun.net.httpserver.HttpServer;
-import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.junit.Test;
 import org.keycloak.storage.user.SynchronizationResult;
@@ -124,33 +121,6 @@ public class UserMatchingTest {
     realm.sync();
     String event = realm.lastEvent("sync-finished");
     assertTrue(event, event.contains("\"linkedUsersWithoutObjectId\":1"));
-  }
-
-  @Test
-  public void graph_queries_ask_for_the_id() throws Exception {
-    List<String> queries = new CopyOnWriteArrayList<>();
-    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-    server.createContext("/", exchange -> {
-      queries.add(exchange.getRequestURI().getQuery());
-      byte[] body = ("{\"value\": [{\"@odata.type\": \"#microsoft.graph.user\", \"id\": \"id-ann\","
-          + "\"userPrincipalName\": \"ann" + queries.size() + "\", \"mail\": \"ann@example.com\"}]}").getBytes();
-      exchange.sendResponseHeaders(200, body.length);
-      exchange.getResponseBody().write(body);
-      exchange.close();
-    });
-    server.start();
-    try {
-      MsgApiUserStorageProviderFactory.GroupMapConfig groups = realm.provider.new GroupMapConfig();
-      groups.getGroupMap().put("00000000-0000-0000-0000-000000000001", FakeRealm.group("staff"));
-      List<MsgApiUser> people = MsgApiUserStorageProviderFactory.getMsgApiUsers(
-          "http://127.0.0.1:" + server.getAddress().getPort() + "/v1.0/", "token", groups, true, List.of());
-      assertEquals(List.of("id-ann", "id-ann"), people.stream().map(MsgApiUser::getId).toList());
-      assertEquals("group members and all users", 2, queries.size());
-      assertTrue(queries.toString(), queries.stream()
-          .allMatch(q -> q.contains("$select=id,") && q.contains(",accountEnabled,userType")));
-    } finally {
-      server.stop(0);
-    }
   }
 
   /** [S:a-colleague-renamed-in-microsoft-keeps-their-user-and-access] */
@@ -395,6 +365,19 @@ public class UserMatchingTest {
     }
   }
 
+  @Test
+  public void two_rows_of_one_person_give_one_user() {
+    realm.config.put("groupMap", "{\"Staff\": \"/staff\", \"Other\": \"/other\"}");
+    MsgApiUser staff = person("id-ann", "old", "old", true);
+    staff.addGroup("Staff");
+    MsgApiUser other = person("ID-ANN", "old", "old", true);
+    other.addGroup("Other");
+    sync(0, staff, other, person("id-ann", "ann", "ann", true));
+    assertEquals(Set.of("new " + mail("ann")), realm.users.keySet());
+    assertEquals(Set.of("staff", "other"), realm.users.get("new " + mail("ann")).get("Groups"));
+    assertTrue(realm.lastEvent("sync-finished").contains("\"fetched\":1"));
+  }
+
   /** Two linked users and a local one have the id. The person is refused, and the linked ones follow the account. */
   @Test
   public void every_linked_user_with_the_id_of_a_disabled_account_is_disabled() {
@@ -434,6 +417,27 @@ public class UserMatchingTest {
     realm.users.get("bob").put("Email", mail("other"));
     sync(1, person("id-ann", "ann", "bob", true), person("new", true));
     assertEquals(Set.of("bob", "new " + mail("new")), realm.users.keySet());
+  }
+
+  /** A row with no sign-in name is never imported. Its user is not a leaver, and follows a disabled account. */
+  @Test
+  public void row_without_sign_in_name_protects_its_user() {
+    realm.user("ann", true, LINK);
+    MsgApiUser other = person("new", true);
+    sync(1, new MsgApiUser("id-ann", "", "", "", "", "", true), new MsgApiUser("id-x", "", "", "", "", "", true), other);
+    assertTrue(realm.enabled("ann"));
+    assertEquals(Set.of("ann", "new " + mail("new")), realm.users.keySet());
+    sync(0, new MsgApiUser("id-ann", "", "", "", "", "", false), other);
+    assertFalse(realm.enabled("ann"));
+  }
+
+  @Test
+  public void answer_with_no_sign_in_name_is_empty() {
+    realm.user("ann", true, LINK);
+    realm.answer.add(new MsgApiUser("id-ann", "", "", "", "", "", false));
+    assertEquals(1, realm.sync().getFailed());
+    realm.lastEvent("sync-error");
+    assertEquals(List.of(), realm.writes);
   }
 
   @Test

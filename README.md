@@ -33,6 +33,7 @@ patches can be offered upstream as they are:
 | `importUpnDomains` | empty | `adoreal.com` | Only **Member** accounts whose UPN or mail is on a listed domain are imported; guests and other domains are skipped. Applies to the group-members path and the all-users path. |
 | `validateAuthority` | `true` | `true` | OFF skips Microsoft's instance discovery and authority validation, for a private or test authority. Used by adoreal-keycloak's integration tests against a stub. |
 | `syncErrorEmail` | empty | empty | Where a failing sync is reported by mail. Upstream mailed its own address; empty now sends nothing (the admin event and the server log remain). |
+| `disableLimitPercent`, `disableLimitFloor` | empty | - | A sync changes nobody when it would disable or remove more than this percentage of the users it manages **and** more people than this number. Set both or neither; empty means no limit. An example is `10` and `5`. To let a correct answer through, raise the limit for one sync and then set it back. |
 
 Build and test: `mvn -B package` (Java 17, Maven 3.9); the shaded jar is `target/msg-api-user-federation-<version>.jar`.
 Unit tests: `AdorealPatchesTest`. Upstream: https://github.com/RiskManagementGroup/keycloak-msg-api-user-federation

@@ -17,9 +17,11 @@ public final class MsgApiUserStorageProviderConstants {
     public static final String CONFIG_KEY_DO_NOT_OVERRIDE_MOBILE_WITH_EMPTY = "doNotOverrideMobileWithEmpty";
     public static final String CONFIG_KEY_ENABLE_FULL_SYNC_WITH_SPECIFIC_TIME = "enableFullSyncWithSpecificTime";
     public static final String CONFIG_KEY_FULL_SYNC_SPECIFIC_TIME = "fullSyncSpecificTime";
-    // adoreal fork (README "Adoreal fork"): three options, each defaulting to upstream behaviour.
+    // adoreal fork (README "Adoreal fork"): each option defaults to upstream behaviour.
     public static final String CONFIG_KEY_REMOVE_MISSING_USERS = "removeMissingUsers";
     public static final String CONFIG_KEY_IMPORT_UPN_DOMAINS = "importUpnDomains";
     public static final String CONFIG_KEY_SYNC_ERROR_EMAIL = "syncErrorEmail";
     public static final String CONFIG_KEY_VALIDATE_AUTHORITY = "validateAuthority";
+    public static final String CONFIG_KEY_DISABLE_LIMIT_PERCENT = "disableLimitPercent";
+    public static final String CONFIG_KEY_DISABLE_LIMIT_FLOOR = "disableLimitFloor";
 }

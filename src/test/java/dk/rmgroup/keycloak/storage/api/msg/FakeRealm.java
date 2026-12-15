@@ -3,6 +3,7 @@ package dk.rmgroup.keycloak.storage.api.msg;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.RETURNS_DEFAULTS;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -14,6 +15,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
@@ -21,6 +23,9 @@ import java.util.stream.Stream;
 import org.keycloak.events.EventListenerProvider;
 import org.keycloak.events.EventListenerProviderFactory;
 import org.keycloak.events.admin.AdminEvent;
+import org.keycloak.models.GroupModel;
+import org.keycloak.models.GroupProvider;
+import org.keycloak.models.GroupProviderFactory;
 import org.keycloak.models.KeycloakContext;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.KeycloakSessionFactory;
@@ -71,15 +76,24 @@ class FakeRealm {
     when(listener.isGlobal()).thenReturn(true);
     when(listener.create(any())).thenReturn(recorder);
     when(sessions.getProviderFactoriesStream(EventListenerProvider.class)).thenAnswer(i -> Stream.of(listener));
+    doReturn(mock(GroupProviderFactory.class)).when(sessions).getProviderFactory(GroupProvider.class);
     when(sessions.create()).thenAnswer(i -> open());
   }
 
   /** Adds a user that equals the person of the same name, and gives its id. */
   String user(String name, boolean enabled, String link) {
     users.put(name, new HashMap<>(Map.of("Username", mail(name), "Email", mail(name), "FirstName", name,
-        "LastName", "Test", "@mobile", "", "Enabled", enabled)));
+        "LastName", "Test", "@mobile", "", "Enabled", enabled, "Groups", Set.of())));
     users.get(name).put("FederationLink", link);
     return name;
+  }
+
+  /** A top level group of the realm. Its id is its name. */
+  static GroupModel group(String name) {
+    GroupModel group = mock(GroupModel.class);
+    when(group.getId()).thenReturn(name);
+    when(group.getName()).thenReturn(name);
+    return group;
   }
 
   static String mail(String name) {
@@ -129,6 +143,9 @@ class FakeRealm {
       }
       return RETURNS_DEFAULTS.answer(i);
     });
+    GroupProvider groups = mock(GroupProvider.class);
+    when(groups.getGroupByName(any(), any(), any())).thenAnswer(i -> group(i.getArgument(2)));
+    when(session.groups()).thenReturn(groups);
     KeycloakContext context = mock(KeycloakContext.class);
     when(session.getTransactionManager()).thenReturn(transaction);
     when(session.realms()).thenReturn(realms);
@@ -179,7 +196,7 @@ class FakeRealm {
         case "addUser":
           String name = i.getArgument(1);
           String id = "new " + name;
-          staged.put(id, new HashMap<>(Map.of("Username", name, "Enabled", false)));
+          staged.put(id, new HashMap<>(Map.of("Username", name, "Enabled", false, "Groups", Set.of())));
           touched.add(id);
           writes.add(id);
           return user(id, staged, touched);
@@ -203,15 +220,35 @@ class FakeRealm {
       if (method.equals("getId")) {
         return id;
       }
+      @SuppressWarnings("unchecked")
+      Set<String> groups = new TreeSet<>((Set<String>) staged.get(id).get("Groups"));
+      switch (method) {
+        case "getGroupsStream":
+          return groups.stream().map(FakeRealm::group);
+        case "isMemberOf":
+          return groups.contains(((GroupModel) i.getArgument(0)).getId());
+        case "joinGroup":
+          groups.add(((GroupModel) i.getArgument(0)).getId());
+          return write(id, "Groups", groups, staged, touched);
+        case "leaveGroup":
+          groups.remove(((GroupModel) i.getArgument(0)).getId());
+          return write(id, "Groups", groups, staged, touched);
+        default:
+      }
       if (method.startsWith("set")) {
-        if (touched.add(id)) {
-          staged.put(id, new HashMap<>(staged.get(id)));
-        }
-        staged.get(id).put(key, i.getArgument(attribute ? 1 : 0));
-        writes.add(id + "." + key);
-        return null;
+        return write(id, key, i.getArgument(attribute ? 1 : 0), staged, touched);
       }
       return staged.get(id).containsKey(key) ? staged.get(id).get(key) : RETURNS_DEFAULTS.answer(i);
     });
+  }
+
+  private Object write(String id, String key, Object value, Map<String, Map<String, Object>> staged,
+      Set<String> touched) {
+    if (touched.add(id)) {
+      staged.put(id, new HashMap<>(staged.get(id)));
+    }
+    staged.get(id).put(key, value);
+    writes.add(id + "." + key);
+    return null;
   }
 }

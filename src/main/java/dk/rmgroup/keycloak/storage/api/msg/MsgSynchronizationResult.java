@@ -4,6 +4,7 @@ import org.keycloak.storage.user.SynchronizationResult;
 
 public class MsgSynchronizationResult extends SynchronizationResult {
   private int fetched;
+  private Integer linkedUsersWithoutObjectId;
 
   public int getFetched() {
     return fetched;
@@ -11,6 +12,15 @@ public class MsgSynchronizationResult extends SynchronizationResult {
 
   public void setFetched(int fetched) {
     this.fetched = fetched;
+  }
+
+  /** The number, or the text "unknown" when the users could not be read after the writes. */
+  public Object getLinkedUsersWithoutObjectId() {
+    return linkedUsersWithoutObjectId == null ? "unknown" : linkedUsersWithoutObjectId;
+  }
+
+  public void setLinkedUsersWithoutObjectId(int linkedUsersWithoutObjectId) {
+    this.linkedUsersWithoutObjectId = linkedUsersWithoutObjectId;
   }
 
   @Override

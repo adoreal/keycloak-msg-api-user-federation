@@ -22,7 +22,6 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -45,6 +44,7 @@ import org.keycloak.models.utils.KeycloakModelUtils;
 import org.keycloak.provider.ProviderConfigProperty;
 import org.keycloak.provider.ProviderConfigurationBuilder;
 import org.keycloak.storage.StoreSyncEvent;
+import org.keycloak.storage.UserStoragePrivateUtil;
 import org.keycloak.storage.UserStorageProviderFactory;
 import org.keycloak.storage.UserStorageProviderModel;
 import org.keycloak.storage.user.ImportSynchronization;
@@ -56,6 +56,8 @@ import com.microsoft.aad.msal4j.ClientCredentialFactory;
 import com.microsoft.aad.msal4j.ClientCredentialParameters;
 import com.microsoft.aad.msal4j.ConfidentialClientApplication;
 import com.microsoft.aad.msal4j.IAuthenticationResult;
+
+import dk.rmgroup.keycloak.storage.api.msg.SyncPlan.RealmUser;
 
 import static dk.rmgroup.keycloak.storage.api.msg.MsgApiUserStorageProviderConstants.CONFIG_DEFAULT_AUTHORITY;
 import static dk.rmgroup.keycloak.storage.api.msg.MsgApiUserStorageProviderConstants.CONFIG_DEFAULT_MSG_URL;
@@ -73,6 +75,8 @@ import static dk.rmgroup.keycloak.storage.api.msg.MsgApiUserStorageProviderConst
 import static dk.rmgroup.keycloak.storage.api.msg.MsgApiUserStorageProviderConstants.CONFIG_KEY_ONLY_USE_GROUPS_IN_GROUP_MAP;
 import static dk.rmgroup.keycloak.storage.api.msg.MsgApiUserStorageProviderConstants.CONFIG_KEY_SCOPE;
 import static dk.rmgroup.keycloak.storage.api.msg.MsgApiUserStorageProviderConstants.CONFIG_KEY_SECRET;
+import static dk.rmgroup.keycloak.storage.api.msg.MsgApiUserStorageProviderConstants.CONFIG_KEY_DISABLE_LIMIT_FLOOR;
+import static dk.rmgroup.keycloak.storage.api.msg.MsgApiUserStorageProviderConstants.CONFIG_KEY_DISABLE_LIMIT_PERCENT;
 import static dk.rmgroup.keycloak.storage.api.msg.MsgApiUserStorageProviderConstants.CONFIG_KEY_REMOVE_MISSING_USERS;
 import static dk.rmgroup.keycloak.storage.api.msg.MsgApiUserStorageProviderConstants.CONFIG_KEY_IMPORT_UPN_DOMAINS;
 import static dk.rmgroup.keycloak.storage.api.msg.MsgApiUserStorageProviderConstants.CONFIG_KEY_SYNC_ERROR_EMAIL;
@@ -84,8 +88,6 @@ public class MsgApiUserStorageProviderFactory
   protected final List<ProviderConfigProperty> configMetadata;
 
   private static final Logger logger = Logger.getLogger(MsgApiUserStorageProviderFactory.class);
-
-  private static final int USER_REMOVE_PAGE_SIZE = 100;
 
   private static final int USER_IMPORT_PAGE_SIZE = 100;
 
@@ -211,6 +213,19 @@ public class MsgApiUserStorageProviderFactory
         .helpText("ON: the authority is validated through Microsoft's instance discovery (keep ON for login.microsoftonline.com). OFF skips instance discovery and validation, only for a private or test authority that Microsoft does not know.")
         .defaultValue("true")
         .add()
+        .property()
+        .name(CONFIG_KEY_DISABLE_LIMIT_PERCENT)
+        .label("Disable limit, percentage")
+        .type(ProviderConfigProperty.STRING_TYPE)
+        .helpText(
+            "A synchronization changes nobody when it would disable or remove more than this percentage of the users of this provider, and also more people than \"Disable limit, number\". Set both or neither. Empty means no limit.")
+        .add()
+        .property()
+        .name(CONFIG_KEY_DISABLE_LIMIT_FLOOR)
+        .label("Disable limit, number")
+        .type(ProviderConfigProperty.STRING_TYPE)
+        .helpText("The number of people that a synchronization may always disable or remove, whatever the percentage is.")
+        .add()
         .build();
   }
 
@@ -286,6 +301,12 @@ public class MsgApiUserStorageProviderFactory
 
     if (!"-1".equals(config.get("changedSyncPeriod", "")) && config.get(CONFIG_KEY_ENABLE_FULL_SYNC_WITH_SPECIFIC_TIME, false)) {
       throw new ComponentValidationException("Cannot enable both periodic changed users sync and full sync with specific time simultaneously!");
+    }
+
+    try {
+      SyncPlan.Limit.of(config);
+    } catch (ConfigException e) {
+      throw new ComponentValidationException(e.getMessage());
     }
 
     GroupMapConfig groupMapConfig = getGroupMapConfig(session, realm, config);
@@ -400,8 +421,10 @@ public class MsgApiUserStorageProviderFactory
     List<String> errors = new ArrayList<>();
 
     boolean hasImportFinished = false;
+    String errorEvent = "See server log for more details!";
 
     try {
+      SyncPlan.Limit limit = SyncPlan.Limit.of(model);
       String token = directory.getToken();
 
       GroupMapConfig groupMapConfig = getGroupMapConfig(sessionFactory, realmId, model);
@@ -424,8 +447,17 @@ public class MsgApiUserStorageProviderFactory
 
           Boolean doNotOverrideMobileWithEmpty = model.get(CONFIG_KEY_DO_NOT_OVERRIDE_MOBILE_WITH_EMPTY, false);
 
-          MsgApiUserResult result = importApiUsers(sessionFactory, realmId, model, apiUsers, allowUpdateUpnDomains,
-              groupMapConfig, doNotOverrideMobileWithEmpty, model.get(CONFIG_KEY_REMOVE_MISSING_USERS, true));
+          boolean removeMissingUsers = model.get(CONFIG_KEY_REMOVE_MISSING_USERS, true);
+          SyncPlan plan = new SyncPlan(apiUsers, readRealmUsers(sessionFactory, realmId, model.getId()),
+              allowUpdateUpnDomains, removeMissingUsers);
+          String refusal = plan.getRefusal(limit);
+          if (refusal != null) {
+            errorEvent = refusal;
+            throw new IllegalStateException(refusal);
+          }
+
+          MsgApiUserResult result = importApiUsers(sessionFactory, realmId, model, plan, apiUsers, allowUpdateUpnDomains,
+              groupMapConfig, doNotOverrideMobileWithEmpty, removeMissingUsers);
 
           synchronizationResult = result.synchronizationResult;
           errors = result.errors;
@@ -483,8 +515,7 @@ public class MsgApiUserStorageProviderFactory
         }
       }
     } else {
-      adminEventLogger.log(String.format("user-storage/%s/sync-error", model.getName()),
-          "See server log for more details!");
+      adminEventLogger.log(String.format("user-storage/%s/sync-error", model.getName()), errorEvent);
 
       if (mailErrors) try {
         String body = String.format(
@@ -602,16 +633,28 @@ public class MsgApiUserStorageProviderFactory
     return groupMapConfig;
   }
 
+  /**
+   * Reads every user in one transaction. The local storage is asked directly, because session.users() answers a
+   * failed read with an empty stream, and the sync has to stop on one.
+   */
+  private static List<RealmUser> readRealmUsers(KeycloakSessionFactory sessionFactory, String realmId, String fedId) {
+    return KeycloakModelUtils.runJobInTransactionWithResult(sessionFactory, (KeycloakSession session) -> {
+      RealmModel realm = session.realms().getRealm(realmId);
+      session.getContext().setRealm(realm);
+      return UserStoragePrivateUtil.userLocalStorage(session)
+          .searchForUserStream(realm, Map.of(UserModel.INCLUDE_SERVICE_ACCOUNT, "false"), null, null)
+          .map(u -> new RealmUser(u.getId(), u.getUsername(), u.isEnabled(), fedId.equals(u.getFederationLink())))
+          .collect(Collectors.toList());
+    });
+  }
+
   private MsgApiUserResult importApiUsers(KeycloakSessionFactory sessionFactory, final String realmId,
-      final ComponentModel fedModel, List<MsgApiUser> apiUsers, List<String> allowUpdateUpnDomains,
+      final ComponentModel fedModel, SyncPlan plan, List<MsgApiUser> apiUsers, List<String> allowUpdateUpnDomains,
       GroupMapConfig groupMapConfig, Boolean doNotOverrideMobileWithEmpty, boolean removeMissingUsers) {
     final Map<String, GroupModel> groupMap = groupMapConfig.groupMap;
     final List<GroupModel> groupsForUsersNotInMappedGroups = groupMapConfig.groupsForUsersNotInMappedGroups;
 
     final String fedId = fedModel.getId();
-
-    final Set<String> apiUsersUpnSet = apiUsers.stream().map(u -> u.getUserPrincipalName()).distinct()
-        .collect(Collectors.toSet());
 
     final List<String> errors = new ArrayList<>();
 
@@ -620,78 +663,30 @@ public class MsgApiUserStorageProviderFactory
     final AtomicInteger updatedCount = new AtomicInteger(0);
     final AtomicInteger failedCount = new AtomicInteger(0);
 
-    final int totalExistingUsers = KeycloakModelUtils.runJobInTransactionWithResult(sessionFactory,
-        (KeycloakSession session) -> {
-          try {
-            RealmModel realm = session.realms().getRealm(realmId);
-            session.getContext().setRealm(realm);
-            UserProvider userProvider = session.users();
-            return userProvider.getUsersCount(realm);
-          } catch (Exception e) {
-            logger.errorf(e,
-                "Error getting user count in federation provider '%s'. Will not be able to remove non existing users!",
-                fedModel.getName());
-            errors.add(String.format(
-                "Error getting user count in federation provider '%s'. Will not be able to remove non existing users! Exception:<br/>%s",
-                fedModel.getName(), getErrorMessage(e)));
-            return -1;
-          }
-        });
-
     Boolean onlyUseGroupsInGroupMap = fedModel.get(CONFIG_KEY_ONLY_USE_GROUPS_IN_GROUP_MAP, false);
 
-    final CopyOnWriteArrayList<UserModel> missingUsers = new CopyOnWriteArrayList<>();
-
-    if (totalExistingUsers > 0) {
-      int totalPagesExistingUsers = (int) Math.ceil((double) totalExistingUsers / USER_REMOVE_PAGE_SIZE);
-
-      IntStream.range(0, totalPagesExistingUsers).parallel().forEach(page -> {
-        KeycloakModelUtils.runJobInTransaction(sessionFactory, (KeycloakSession session) -> {
-          RealmModel realm = session.realms().getRealm(realmId);
-          session.getContext().setRealm(realm);
-          UserProvider userProvider = session.users();
-          int firstResult = page * USER_REMOVE_PAGE_SIZE;
-          int maxResults = USER_REMOVE_PAGE_SIZE;
-
-          try {
-            missingUsers.addAll(userProvider
-                .searchForUserStream(realm, new HashMap<>(), firstResult, maxResults)
-                .filter(u -> fedId.equals(u.getFederationLink()) && !apiUsersUpnSet.contains(u.getUsername()))
-                .collect(Collectors.toList()));
-          } catch (Exception e) {
-            logger.errorf(e,
-                "Error getting users to remove in federation provider '%s'. Might not be able to remove all non existing users!",
-                fedModel.getName());
-            errors.add(String.format(
-                "Error getting users to remove in federation provider '%s'. Might not be able to remove all non existing users! Exception:<br/>%s",
-                fedModel.getName(), getErrorMessage(e)));
-          }
-        });
-      });
-    }
-
-    for (final UserModel user : missingUsers) {
+    for (final RealmUser user : plan.missing) {
       try {
         if (removeMissingUsers) {
           KeycloakModelUtils.runJobInTransaction(sessionFactory, (KeycloakSession session) -> {
             RealmModel realm = session.realms().getRealm(realmId);
             session.getContext().setRealm(realm);
-            UserModel leaver = session.users().getUserById(realm, user.getId());
+            UserModel leaver = session.users().getUserById(realm, user.id());
             if (leaver != null) {
               session.users().removeUser(realm, leaver);
             }
           });
           removedCount.incrementAndGet();
-        } else if (disableUser(sessionFactory, realmId, user.getId())) {
+        } else if (disableUser(sessionFactory, realmId, user.id())) {
           updatedCount.incrementAndGet();
         }
       } catch (Exception e) {
         logger.errorf(e,
             "Error removing non existing user with username '%s' in federation provider '%s'",
-            user.getUsername(), fedModel.getName());
+            user.username(), fedModel.getName());
         errors.add(String.format(
             "Error removing non existing user with username '%s' in federation provider '%s'. Exception:<br/>%s",
-            user.getUsername(), fedModel.getName(), getErrorMessage(e)));
+            user.username(), fedModel.getName(), getErrorMessage(e)));
         failedCount.incrementAndGet();
       }
     }

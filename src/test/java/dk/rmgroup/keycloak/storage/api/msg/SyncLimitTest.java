@@ -1,6 +1,7 @@
 package dk.rmgroup.keycloak.storage.api.msg;
 
 import static dk.rmgroup.keycloak.storage.api.msg.FakeRealm.LINK;
+import static dk.rmgroup.keycloak.storage.api.msg.FakeRealm.OBJECT_ID;
 import static dk.rmgroup.keycloak.storage.api.msg.FakeRealm.person;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -216,22 +217,48 @@ public class SyncLimitTest {
   @Test
   public void takeovers_count_by_sign_in_name() {
     realm(50, 0, 6);
-    realm.users.values().forEach(row -> row.put("FederationLink", null));
+    unlink();
     realm.config.put("allowUpdateUpnDomains", "example.com");
     limit("10", "5");
     assertRefused(6);
   }
 
   @Test
+  public void takeovers_count_by_email() {
+    realm(50, 0, 6);
+    unlink();
+    realm.users.values().forEach(row -> row.put("Username", "old " + row.get("Username")));
+    realm.config.put("allowUpdateUpnDomains", "example.com");
+    limit("10", "5");
+    assertRefused(6);
+  }
+
+  private void unlink() {
+    realm.users.values().forEach(row -> row.put("FederationLink", null));
+    realm.users.values().forEach(row -> row.remove(OBJECT_ID));
+  }
+
+  @Test
   public void no_takeover_option_means_not_counted() {
     realm(50, 0, 6);
-    realm.users.values().forEach(row -> row.put("FederationLink", null));
+    unlink();
     limit("10", "5");
     assertEquals("each is refused alone, as before", 50, realm.sync().getFailed());
     realm.lastEvent("sync-finished");
   }
 
   /** Without the option a missing user is removed, as upstream does. */
+  @Test
+  public void listed_local_users_without_the_takeover_option_are_not_in_the_total() {
+    realm(50, 6, 0);
+    for (int i = 0; i < 20; i++) {
+      realm.user("local" + i, true, null);
+      realm.answer.add(person("local" + i, true));
+    }
+    limit("10", "5");
+    assertRefused(6);
+  }
+
   @Test
   public void removals_count() {
     realm(50, 6, 0);

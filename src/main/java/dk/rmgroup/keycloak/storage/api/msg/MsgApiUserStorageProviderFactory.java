@@ -133,7 +133,7 @@ public class MsgApiUserStorageProviderFactory
         .label("Allow taking over users from UPN domains")
         .type(ProviderConfigProperty.STRING_TYPE)
         .helpText(
-            "Allow taking over federation for users whose UPN is one of the domains in this comma separated list. Note that this may overwrite data on existing users in the database!")
+            "Allow taking over federation for users whose UPN or mail is on one of the domains in this comma separated list. Note that this may overwrite data on existing users in the database!")
         .add()
         .property()
         .name(CONFIG_KEY_GROUP_MAP)
@@ -437,18 +437,11 @@ public class MsgApiUserStorageProviderFactory
         List<MsgApiUser> apiUsers = directory.getUsers(token, groupMapConfig);
 
         try {
-          String allowUpdateUpnDomainsCommaSeparated = model.get(CONFIG_KEY_ALLOW_UPDATE_UPN_DOMAINS);
-          List<String> allowUpdateUpnDomains = null;
-          if (allowUpdateUpnDomainsCommaSeparated != null && !allowUpdateUpnDomainsCommaSeparated.isEmpty()) {
-            allowUpdateUpnDomains = Arrays.stream(allowUpdateUpnDomainsCommaSeparated.split(",")).map(String::trim)
-                .collect(Collectors.toList());
-          }
-
           Boolean doNotOverrideMobileWithEmpty = model.get(CONFIG_KEY_DO_NOT_OVERRIDE_MOBILE_WITH_EMPTY, false);
 
           boolean removeMissingUsers = model.get(CONFIG_KEY_REMOVE_MISSING_USERS, true);
           SyncPlan plan = new SyncPlan(apiUsers, readRealmUsers(sessionFactory, realmId, model.getId()),
-              allowUpdateUpnDomains, removeMissingUsers);
+              parseDomains(model.get(CONFIG_KEY_ALLOW_UPDATE_UPN_DOMAINS)), removeMissingUsers);
           String refusal = plan.getRefusal(limit);
           if (refusal != null) {
             errorEvent = refusal;
@@ -642,8 +635,8 @@ public class MsgApiUserStorageProviderFactory
       session.getContext().setRealm(realm);
       return UserStoragePrivateUtil.userLocalStorage(session)
           .searchForUserStream(realm, Map.of(UserModel.INCLUDE_SERVICE_ACCOUNT, "false"), null, null)
-          .map(u -> new RealmUser(u.getId(), u.getUsername(), u.getFirstAttribute(ATTRIBUTE_OBJECT_ID), u.isEnabled(),
-              fedId.equals(u.getFederationLink())))
+          .map(u -> new RealmUser(u.getId(), u.getUsername(), u.getEmail(), u.getFirstAttribute(ATTRIBUTE_OBJECT_ID),
+              u.isEnabled(), fedId.equals(u.getFederationLink())))
           .collect(Collectors.toList());
     });
   }
@@ -751,7 +744,7 @@ public class MsgApiUserStorageProviderFactory
     RealmModel realm = session.realms().getRealm(realmId);
     session.getContext().setRealm(realm);
 
-    UserModel importedUser = match.user() == null ? session.users().addUser(realm, apiUser.getUserPrincipalName())
+    UserModel importedUser = match.user() == null ? session.users().addUser(realm, apiUser.getMail())
         : session.users().getUserById(realm, match.user().id());
     if (importedUser == null) {
       throw new IllegalStateException("The user was removed during the synchronization");
@@ -762,6 +755,8 @@ public class MsgApiUserStorageProviderFactory
     if (attributesChanged) {
       importedUser.setFederationLink(fedId);
       importedUser.setSingleAttribute(ATTRIBUTE_OBJECT_ID, apiUser.getId());
+      // The username follows the email, so an old address never leads to this user.
+      importedUser.setUsername(apiUser.getMail());
       importedUser.setEmail(apiUser.getMail());
       importedUser.setEmailVerified(true);
       importedUser.setFirstName(apiUser.getGivenName());
@@ -883,9 +878,9 @@ public class MsgApiUserStorageProviderFactory
   private static boolean apiUserEqualsLocalUser(MsgApiUser apiUser, UserModel localUser, String fedId,
       boolean doNotOverrideMobileWithEmpty) {
     return fedId.equals(localUser.getFederationLink()) &&
-        equalText(apiUser.getId(), localUser.getFirstAttribute(ATTRIBUTE_OBJECT_ID)) &&
-        Objects.equals(apiUser.getUserPrincipalName(), localUser.getUsername()) &&
-        Objects.equals(apiUser.getMail(), localUser.getEmail()) &&
+        apiUser.getId().equalsIgnoreCase(localUser.getFirstAttribute(ATTRIBUTE_OBJECT_ID)) &&
+        apiUser.getMail().equalsIgnoreCase(localUser.getUsername()) &&
+        apiUser.getMail().equalsIgnoreCase(localUser.getEmail()) &&
         equalText(apiUser.getGivenName(), localUser.getFirstName()) &&
         equalText(apiUser.getSurname(), localUser.getLastName()) &&
         (equalText(apiUser.getMobilePhone(), localUser.getFirstAttribute("mobile"))

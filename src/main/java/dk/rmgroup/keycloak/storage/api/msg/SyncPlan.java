@@ -3,12 +3,19 @@ package dk.rmgroup.keycloak.storage.api.msg;
 import static dk.rmgroup.keycloak.storage.api.msg.MsgApiUserStorageProviderConstants.CONFIG_KEY_DISABLE_LIMIT_FLOOR;
 import static dk.rmgroup.keycloak.storage.api.msg.MsgApiUserStorageProviderConstants.CONFIG_KEY_DISABLE_LIMIT_PERCENT;
 
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.keycloak.component.ComponentModel;
 
@@ -18,7 +25,7 @@ import com.google.common.base.Strings;
 final class SyncPlan {
 
   /** A user of the realm. Linked means that this provider manages it. */
-  record RealmUser(String id, String username, String objectId, boolean enabled, boolean linked) {
+  record RealmUser(String id, String username, String email, String objectId, boolean enabled, boolean linked) {
   }
 
   /** A person, the user they are (null for a new one), and why they may not be imported (null when they may). */
@@ -51,45 +58,111 @@ final class SyncPlan {
     }
   }
 
-  final List<Match> matches;
+  /** One match for each person, in a fixed order. A person whose account and user are both off may have none. */
+  final List<Match> matches = new ArrayList<>();
   /** Linked users whom the answer is missing, enabled or not. */
   final List<RealmUser> missing;
   private final boolean emptyAnswer;
   private final int total;
   private final int number;
 
+  /** Stored object ids are tried first, then usernames with the sign-in name, then emails with the email. */
   SyncPlan(List<MsgApiUser> people, List<RealmUser> users, List<String> takeoverDomains,
       boolean removeMissingUsers) {
-    Map<String, MsgApiUser> peopleByName = people.stream()
-        .collect(Collectors.toMap(MsgApiUser::getUserPrincipalName, Function.identity(), (a, b) -> a));
-    Map<String, RealmUser> usersByName = users.stream()
-        .collect(Collectors.toMap(RealmUser::username, Function.identity()));
-    matches = people.stream().map(person -> {
-      RealmUser user = usersByName.get(person.getUserPrincipalName());
-      boolean refused = user != null && !user.linked()
-          && !isTakeoverAllowed(person.getUserPrincipalName(), takeoverDomains);
-      return new Match(person, user,
-          refused ? "the user that matches is not linked to this provider, and no takeover domain allows it" : null);
-    }).collect(Collectors.toList());
-    missing = users.stream().filter(u -> u.linked() && !peopleByName.containsKey(u.username()))
+    Map<String, List<RealmUser>> byObjectId = index(users, RealmUser::objectId);
+    Map<String, List<RealmUser>> byUsername = index(users, RealmUser::username);
+    Map<String, List<RealmUser>> byEmail = index(users, RealmUser::email);
+    Map<MsgApiUser, List<RealmUser>> found = new LinkedHashMap<>();
+    Map<RealmUser, List<MsgApiUser>> claims = new HashMap<>();
+    people.stream().sorted(Comparator.comparing((MsgApiUser p) -> key(p.getId())).thenComparing(p -> key(p.getMail()))
+        .thenComparing(p -> key(p.getUserPrincipalName()))).forEach(person -> {
+          List<RealmUser> first = Stream.of(byObjectId.get(key(person.getId())),
+              byUsername.get(key(person.getUserPrincipalName())), byEmail.get(key(person.getMail())))
+              .filter(Objects::nonNull).findFirst().orElse(List.of());
+          found.put(person, first);
+          first.forEach(user -> claims.computeIfAbsent(user, u -> new ArrayList<>()).add(person));
+        });
+
+    Map<RealmUser, MsgApiUser> accepted = new HashMap<>();
+    found.forEach((person, candidates) -> {
+      RealmUser user = candidates.isEmpty() ? null : candidates.get(0);
+      if (candidates.size() == 1 && !user.enabled() && !hasId(user) && hasId(person) && !person.getAccountEnabled()) {
+        return;
+      }
+      String refusal = getRefusal(person, candidates, claims, takeoverDomains);
+      matches.add(new Match(person, user, refusal));
+      if (user != null && refusal == null) {
+        accepted.put(user, person);
+      }
+    });
+
+    // A user in a refused match is not missing, unless it has the id of a person who is not listed.
+    missing = users.stream().filter(u -> u.linked() && !accepted.containsKey(u)
+        && claims.getOrDefault(u, List.of()).stream().noneMatch(person -> !hasId(person) || mayBe(person, u)))
         .collect(Collectors.toList());
+    Set<RealmUser> leavers = new HashSet<>(missing);
     // A removal deletes a user that is already disabled too, so it counts as well.
-    Set<RealmUser> removals = removeMissingUsers ? new HashSet<>(missing) : Set.of();
-    List<RealmUser> managed = users.stream().filter(u -> removals.contains(u) || u.enabled() && (u.linked()
-        || peopleByName.containsKey(u.username()) && isTakeoverAllowed(u.username(), takeoverDomains)))
+    List<RealmUser> managed = users.stream().filter(u -> removeMissingUsers && leavers.contains(u)
+        || u.enabled() && (u.linked()
+        || claims.getOrDefault(u, List.of()).stream().anyMatch(p -> isTakeoverAllowed(p, takeoverDomains))))
         .collect(Collectors.toList());
     emptyAnswer = people.isEmpty();
     total = managed.size();
-    number = (int) managed.stream().map(u -> peopleByName.get(u.username()))
-        .filter(person -> person == null || !person.getAccountEnabled()).count();
+    number = (int) managed.stream()
+        .filter(u -> leavers.contains(u) || accepted.containsKey(u) && !accepted.get(u).getAccountEnabled()).count();
+  }
+
+  private static String getRefusal(MsgApiUser person, List<RealmUser> candidates,
+      Map<RealmUser, List<MsgApiUser>> claims, List<String> takeoverDomains) {
+    if (!hasId(person)) {
+      return "the directory gives no object id";
+    }
+    if (candidates.isEmpty()) {
+      return null;
+    }
+    RealmUser user = candidates.get(0);
+    if (candidates.size() > 1) {
+      return "more than one user matches";
+    }
+    if (!mayBe(person, user)) {
+      return "the user that matches has the object id of another person";
+    }
+    if (!user.enabled() && !hasId(user)) {
+      return "the user that matches is disabled and has no object id";
+    }
+    if (claims.get(user).stream().filter(p -> mayBe(p, user)).count() > 1) {
+      return "another person matches the same user";
+    }
+    if (!user.linked() && !isTakeoverAllowed(person, takeoverDomains)) {
+      return "the user that matches is not linked to this provider, and no takeover domain allows it";
+    }
+    return null;
+  }
+
+  private static boolean mayBe(MsgApiUser person, RealmUser user) {
+    return !hasId(user) || key(user.objectId()).equals(key(person.getId()));
+  }
+
+  private static boolean hasId(MsgApiUser person) {
+    return !Strings.isNullOrEmpty(person.getId());
   }
 
   static boolean hasId(RealmUser user) {
     return !Strings.isNullOrEmpty(user.objectId());
   }
 
-  private static boolean isTakeoverAllowed(String userPrincipalName, List<String> takeoverDomains) {
-    return takeoverDomains != null && takeoverDomains.stream().anyMatch(d -> userPrincipalName.endsWith("@" + d));
+  private static Map<String, List<RealmUser>> index(List<RealmUser> users, Function<RealmUser, String> field) {
+    return users.stream().filter(u -> !Strings.isNullOrEmpty(field.apply(u)))
+        .collect(Collectors.groupingBy(u -> key(field.apply(u))));
+  }
+
+  private static String key(String value) {
+    return Strings.nullToEmpty(value).toLowerCase(Locale.ROOT);
+  }
+
+  private static boolean isTakeoverAllowed(MsgApiUser person, List<String> domains) {
+    return domains.stream().anyMatch(d -> key(person.getUserPrincipalName()).endsWith("@" + d)
+        || key(person.getMail()).endsWith("@" + d));
   }
 
   /** Why this sync may not write anything, with numbers and no names. Null when it may. */

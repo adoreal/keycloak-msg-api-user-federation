@@ -22,10 +22,8 @@ When deploying to Docker, copy the file before running `kc.sh build` in the Dock
 
 ## Adoreal fork
 
-Branch `adoreal/26.3.3`, tag `v26.3.3-adoreal.4`, based on upstream `v26.2.5` (the first upstream
-version after it needs Keycloak 26.4+ APIs). Built against Keycloak 26.3.3 for the `adoreal-marketing`
-realm (adoreal-keycloak, ADR-0130). Three options, each defaulting to the upstream behaviour so the
-patches can be offered upstream as they are:
+Branch `adoreal/26.7.4`, built against Keycloak 26.7.4. Every option defaults to the
+upstream behaviour:
 
 | Key | Default | Adoreal sets | Effect |
 |---|---|---|---|
@@ -35,5 +33,26 @@ patches can be offered upstream as they are:
 | `syncErrorEmail` | empty | empty | Where a failing sync is reported by mail. Upstream mailed its own address; empty now sends nothing (the admin event and the server log remain). |
 | `disableLimitPercent`, `disableLimitFloor` | empty | - | A sync changes nobody when it would disable or remove more than this percentage of the users it manages **and** more people than this number. Set both or neither; empty means no limit. An example is `10` and `5`. To let a correct answer through, raise the limit for one sync and then set it back. |
 
+These rules have no option:
+
+- **A bad answer changes nobody.** The sync stops before its first write when a page or the existing users cannot be
+  read, or when the answer holds no person to import. The full sync and the changed-users sync both read the whole
+  directory. A refused sync logs an error and records `sync-error`, with the number of people when both were read.
+- **A person is matched by the Microsoft object id.** The id is stored in the user attribute `microsoftObjectId`. A user
+  with no stored id is matched by username with the sign-in name, then by email. The username follows the Microsoft
+  email. The `sync-finished` event holds the number of linked users with no stored id.
+- **An unsafe match is refused and counted as one failure.** That is a user with the id of another person, a user that
+  two people match, a disabled user with no stored id, or a person with no id. To let a person back in to a disabled
+  user with no stored id, first check that the user belongs to the same person, and then enable it by hand. The next
+  sync stores the id.
+
+`allowUpdateUpnDomains` lets the sync take over a user that is not linked to it. The sign-in name or the email can be on
+a listed domain. Before the first sync, know that:
+
+- The first sync renames each user whose username is not the Microsoft email.
+- Only administrators may write `microsoftObjectId`. Declare it in the user profile with edit permission for `admin` only.
+- Takeover is only for a realm where users cannot change their own email or username. Otherwise a user can claim the
+  account of another person.
+
 Build and test: `mvn -B package` (Java 17, Maven 3.9); the shaded jar is `target/msg-api-user-federation-<version>.jar`.
-Unit tests: `AdorealPatchesTest`. Upstream: https://github.com/RiskManagementGroup/keycloak-msg-api-user-federation
+Unit tests: `AdorealPatchesTest`, `SyncLimitTest`, `UserMatchingTest`. Upstream: https://github.com/RiskManagementGroup/keycloak-msg-api-user-federation

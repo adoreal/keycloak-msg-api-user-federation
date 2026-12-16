@@ -429,9 +429,11 @@ public class MsgApiUserStorageProviderFactory
 
       GroupMapConfig groupMapConfig = getGroupMapConfig(sessionFactory, realmId, model);
 
-      if (!groupMapConfig.criticalErrors.isEmpty()) {
-        throw new ConfigException(
-            String.format("Critical errors found in Group map: %s", String.join(", ", groupMapConfig.criticalErrors)));
+      // A group that the realm does not have counts too: without it, its members look like people who left.
+      List<String> groupErrors = new ArrayList<>(groupMapConfig.criticalErrors);
+      groupErrors.addAll(groupMapConfig.errors);
+      if (!groupErrors.isEmpty()) {
+        throw new ConfigException(String.format("Errors found in Group map: %s", String.join(", ", groupErrors)));
       }
 
       try {
@@ -449,7 +451,7 @@ public class MsgApiUserStorageProviderFactory
             throw new IllegalStateException(refusal);
           }
 
-          MsgApiUserResult result = importApiUsers(sessionFactory, realmId, model, plan, apiUsers.size(), groupMapConfig,
+          MsgApiUserResult result = importApiUsers(sessionFactory, realmId, model, plan, groupMapConfig,
               doNotOverrideMobileWithEmpty, removeMissingUsers);
 
           synchronizationResult = result.synchronizationResult;
@@ -644,7 +646,7 @@ public class MsgApiUserStorageProviderFactory
   }
 
   private MsgApiUserResult importApiUsers(KeycloakSessionFactory sessionFactory, final String realmId,
-      final ComponentModel fedModel, SyncPlan plan, int fetched, GroupMapConfig groupMapConfig,
+      final ComponentModel fedModel, SyncPlan plan, GroupMapConfig groupMapConfig,
       Boolean doNotOverrideMobileWithEmpty, boolean removeMissingUsers) {
     final List<String> errors = new ArrayList<>();
 
@@ -683,7 +685,7 @@ public class MsgApiUserStorageProviderFactory
           errors);
     }
 
-    syncResult.setFetched(fetched);
+    syncResult.setFetched(plan.fetched);
     try {
       syncResult.setLinkedUsersWithoutObjectId((int) readRealmUsers(sessionFactory, realmId, fedModel.getId()).stream()
           .filter(u -> u.linked() && !SyncPlan.hasId(u)).count());
@@ -1025,14 +1027,21 @@ public class MsgApiUserStorageProviderFactory
       }
     }
 
+    // Without this, the members of a renamed or deleted group look like people who left.
+    groupMapDisplayNameSet.removeAll(groupIdsAndMapKeys.values());
+    if (!groupMapDisplayNameSet.isEmpty()) {
+      throw new IllegalStateException("The directory does not return the mapped groups " + groupMapDisplayNameSet);
+    }
+
     return groupIdsAndMapKeys;
   }
 
+  /** Every row of the answer: the members of each mapped group first, then all users. A person can have more rows. */
   static List<MsgApiUser> getMsgApiUsers(String msgBaseUrl, String token, GroupMapConfig groupMapConfig,
       boolean importUsersNotInMappedGroups, List<String> importUpnDomains)
       throws Exception {
     final Map<String, GroupModel> groupMap = groupMapConfig.groupMap;
-    final Map<String, MsgApiUser> usersMap = new HashMap<>();
+    final List<MsgApiUser> rows = new ArrayList<>();
 
     URI baseUri = new URI(msgBaseUrl);
 
@@ -1044,27 +1053,12 @@ public class MsgApiUserStorageProviderFactory
           URL transitiveMembersUrl = baseUri.resolve(String.format(
               "./groups/%s/transitiveMembers?$top=999&$select=%s", groupId, GRAPH_USER_FIELDS)).toURL();
 
-          List<JSONObject> users = fetchAllEntitiesFromMsgGetEndpoint(transitiveMembersUrl, token)
-              .stream()
-              .filter(o -> {
-                String odataType = o.getString("@odata.type");
-                return odataType.equals("#microsoft.graph.user") && isImportable(o, importUpnDomains);
-              }).collect(Collectors.toList());
-
-          users.forEach(u -> {
-            String userPrincipalName = u.getString("userPrincipalName");
-            MsgApiUser user;
-            if (usersMap.containsKey(userPrincipalName)) {
-              user = usersMap.get(userPrincipalName);
-            } else {
-              user = new MsgApiUser(u.optString("id"), userPrincipalName, u.getString("mail"), u.optString("givenName"),
-                  u.optString("surname"), u.optString("mobilePhone"), u.optBoolean("accountEnabled", false));
-              usersMap.put(userPrincipalName, user);
-            }
-            if (!user.getGroups().contains(groupMapKey)) {
-              user.addGroup(groupMapKey);
-            }
-          });
+          fetchAllEntitiesFromMsgGetEndpoint(transitiveMembersUrl, token).stream()
+              .filter(o -> o.getString("@odata.type").equals("#microsoft.graph.user") && isListed(o, importUpnDomains))
+              .map(MsgApiUserStorageProviderFactory::toMsgApiUser).forEach(user -> {
+                user.addGroup(groupMapKey);
+                rows.add(user);
+              });
         } catch (Exception e) {
           throw new RuntimeException(e);
         }
@@ -1076,19 +1070,25 @@ public class MsgApiUserStorageProviderFactory
           .resolve("./users?$top=999&$select=" + GRAPH_USER_FIELDS)
           .toURL();
 
-      List<JSONObject> users = fetchAllEntitiesFromMsgGetEndpoint(usersUrl, token).stream().filter(u -> {
-        String userPrincipalName = u.getString("userPrincipalName");
-        return !usersMap.containsKey(userPrincipalName) && isImportable(u, importUpnDomains);
-      }).collect(Collectors.toList());
-
-      users.forEach(u -> {
-        String userPrincipalName = u.getString("userPrincipalName");
-        usersMap.put(userPrincipalName, new MsgApiUser(u.optString("id"), userPrincipalName, u.getString("mail"), u.optString("givenName"),
-            u.optString("surname"), u.optString("mobilePhone"), u.optBoolean("accountEnabled", false)));
-      });
+      fetchAllEntitiesFromMsgGetEndpoint(usersUrl, token).stream().filter(o -> isListed(o, importUpnDomains))
+          .map(MsgApiUserStorageProviderFactory::toMsgApiUser).forEach(rows::add);
     }
 
-    return usersMap.values().stream().collect(Collectors.toList());
+    return rows;
+  }
+
+  /** A row with an id and no sign-in name is never imported. It is kept, because its user is not a leaver. */
+  private static boolean isListed(JSONObject user, List<String> importUpnDomains) {
+    return user.optString("userPrincipalName").isEmpty() ? !user.optString("id").isEmpty()
+        : isImportable(user, importUpnDomains);
+  }
+
+  /** Throws when a person who can be imported has no accountEnabled: the answer does not say who may sign in. */
+  private static MsgApiUser toMsgApiUser(JSONObject user) {
+    String userPrincipalName = user.optString("userPrincipalName");
+    return new MsgApiUser(user.optString("id"), userPrincipalName, user.optString("mail"), user.optString("givenName"),
+        user.optString("surname"), user.optString("mobilePhone"),
+        userPrincipalName.isEmpty() ? user.optBoolean("accountEnabled", true) : user.getBoolean("accountEnabled"));
   }
 
   /** adoreal: comma separated config value to a lower-case list; null or blank gives an empty list. */

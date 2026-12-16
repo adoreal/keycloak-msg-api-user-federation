@@ -4,6 +4,7 @@ import static dk.rmgroup.keycloak.storage.api.msg.MsgApiUserStorageProviderConst
 import static dk.rmgroup.keycloak.storage.api.msg.MsgApiUserStorageProviderConstants.CONFIG_KEY_DISABLE_LIMIT_PERCENT;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -65,13 +66,16 @@ final class SyncPlan {
   final List<RealmUser> missing;
   /** Enabled linked users with the object id of a disabled account that is not imported. They are only disabled. */
   final List<RealmUser> accountOff = new ArrayList<>();
+  /** The number of people in the answer. */
+  final int fetched;
   private final boolean emptyAnswer;
   private final int total;
   private final int number;
 
   /** Stored object ids are tried first, then usernames with the sign-in name, then emails with the email. */
-  SyncPlan(List<MsgApiUser> people, List<RealmUser> users, List<String> takeoverDomains,
+  SyncPlan(List<MsgApiUser> rows, List<RealmUser> users, List<String> takeoverDomains,
       boolean removeMissingUsers) {
+    Collection<MsgApiUser> people = mergeRows(rows);
     Map<String, List<RealmUser>> byObjectId = index(users, RealmUser::objectId);
     Map<String, List<RealmUser>> byUsername = index(users, RealmUser::username);
     Map<String, List<RealmUser>> byEmail = index(users, RealmUser::email);
@@ -93,11 +97,12 @@ final class SyncPlan {
         return;
       }
       String refusal = getRefusal(person, candidates, claims, takeoverDomains);
-      if (refusal != null && hasId(person) && !person.getAccountEnabled()) {
-        candidates.stream().filter(u -> u.linked() && u.enabled() && hasId(u) && mayBe(person, u))
-            .forEach(accountOff::add);
+      List<RealmUser> off = refusal == null || !hasId(person) || person.getAccountEnabled() ? List.of()
+          : candidates.stream().filter(u -> u.linked() && hasId(u) && mayBe(person, u)).collect(Collectors.toList());
+      off.stream().filter(RealmUser::enabled).forEach(accountOff::add);
+      if (hasSignInName(person) || user != null && off.isEmpty()) {
+        matches.add(new Match(person, user, refusal));
       }
-      matches.add(new Match(person, user, refusal));
       if (user != null && refusal == null) {
         accepted.put(user, person);
       }
@@ -113,17 +118,33 @@ final class SyncPlan {
         || u.enabled() && (u.linked()
         || claims.getOrDefault(u, List.of()).stream().anyMatch(p -> isTakeoverAllowed(p, u, takeoverDomains))))
         .collect(Collectors.toList());
-    emptyAnswer = people.isEmpty();
+    fetched = people.size();
+    emptyAnswer = people.stream().noneMatch(SyncPlan::hasSignInName);
     leavers.addAll(accountOff);
     total = managed.size();
     number = (int) managed.stream()
         .filter(u -> leavers.contains(u) || accepted.containsKey(u) && !accepted.get(u).getAccountEnabled()).count();
   }
 
+  /** One person for each object id. A later row is the newer one, and the mapped groups of all rows are kept. */
+  private static Collection<MsgApiUser> mergeRows(List<MsgApiUser> rows) {
+    Map<String, MsgApiUser> people = new LinkedHashMap<>();
+    for (MsgApiUser row : rows) {
+      MsgApiUser earlier = people.put(hasId(row) ? "id " + key(row.getId()) : key(row.getUserPrincipalName()), row);
+      if (earlier != null) {
+        earlier.getGroups().forEach(row::addGroup);
+      }
+    }
+    return people.values();
+  }
+
   private static String getRefusal(MsgApiUser person, List<RealmUser> candidates,
       Map<RealmUser, List<MsgApiUser>> claims, List<String> takeoverDomains) {
     if (!hasId(person)) {
       return "the directory gives no object id";
+    }
+    if (!hasSignInName(person)) {
+      return "the directory gives no sign-in name";
     }
     if (candidates.isEmpty()) {
       return null;
@@ -156,6 +177,10 @@ final class SyncPlan {
 
   private static boolean hasId(MsgApiUser person) {
     return !Strings.isNullOrEmpty(person.getId());
+  }
+
+  private static boolean hasSignInName(MsgApiUser person) {
+    return !Strings.isNullOrEmpty(person.getUserPrincipalName());
   }
 
   static boolean hasId(RealmUser user) {

@@ -22,7 +22,7 @@ When deploying to Docker, copy the file before running `kc.sh build` in the Dock
 
 ## Adoreal fork
 
-Branch `adoreal/26.7.4`, built against Keycloak 26.7.4. Every option defaults to the
+Branch `adoreal/26.7.4`, version `26.7.4-adoreal.2`, built against Keycloak 26.7.4. Every option defaults to the
 upstream behaviour:
 
 | Key | Default | Adoreal sets | Effect |
@@ -36,11 +36,16 @@ upstream behaviour:
 These rules have no option:
 
 - **A bad answer changes nobody.** The sync stops before its first write when a page or the existing users cannot be
-  read, or when the answer holds no person to import. The full sync and the changed-users sync both read the whole
-  directory. A refused sync logs an error and records `sync-error`, with the number of people when both were read.
+  read, when a group in the configuration is missing in Microsoft or in Keycloak, when a person has no
+  `accountEnabled`, or when the answer holds no person to import. After a group is renamed or deleted on either side,
+  change the group map too. The full sync and the changed-users sync both read the whole directory. A refused sync logs an error and records
+  `sync-error`, with the number of people when both were read.
 - **A person is matched by the Microsoft object id.** The id is stored in the user attribute `microsoftObjectId`. A user
   with no stored id is matched by username with the sign-in name, then by email. The username follows the Microsoft
-  email. The `sync-finished` event holds the number of linked users with no stored id.
+  email. The `sync-finished` event holds the number of linked users with no stored id, disabled users included. Two rows with one id are one
+  person, with the data of the later row and the mapped groups of both.
+- **A row with no sign-in name is not imported.** The user with its id counts as one failure and stays as it is, or is
+  disabled when the account is off.
 - **An unsafe match is refused and counted as one failure.** That is a user with the id of another person, a user that
   two people match, two users with one id, a user of another provider, a disabled user with no stored id, or a person
   with no id. When the account of a refused person is off, each linked user with its id is disabled. To let a person
@@ -50,13 +55,23 @@ These rules have no option:
   disable, the stored id and the groups are written first, and they stay. The names, the phone number and a new enable
   wait until the address is free.
 
+Two cases need a repair by hand:
+
+- **Two linked people swap addresses.** Both fail at every sync, and until the repair each address still belongs to the
+  user of the other person. A realm whose first-login flow links by email can then sign a person in to the wrong user.
+  Give one of the two users another username and email by hand, and then sync. A second sync can be necessary.
+- **Two accounts match one linked user with no stored id.** The user stays enabled, also when those accounts are off.
+  Find out whose user it is, and then correct the user or the accounts.
+
 `allowUpdateUpnDomains` lets the sync take over a user that is not linked to it. The username or the email that matches
-must itself be on a listed domain. Before the first sync, know that:
+must itself be on a listed domain. Takeover by email is new in `26.7.4-adoreal.2`. Before the first sync, know that:
 
 - The first sync renames each user whose username is not the Microsoft email.
-- Only administrators may write `microsoftObjectId`. Declare it in the user profile with edit permission for `admin` only.
+- Only administrators may write `microsoftObjectId`. Declare it in the user profile with
+  view permission for `admin` and no edit permission. The sync can still write it, and an edit through the admin API
+  can then not erase it.
 - Takeover is only for a realm where users cannot change their own email or username. Otherwise a user can claim the
   account of another person.
 
 Build and test: `mvn -B package` (Java 17, Maven 3.9); the shaded jar is `target/msg-api-user-federation-<version>.jar`.
-Unit tests: `AdorealPatchesTest`, `SyncLimitTest`, `UserMatchingTest`. Upstream: https://github.com/RiskManagementGroup/keycloak-msg-api-user-federation
+Unit tests: `AdorealPatchesTest`, `SyncLimitTest`, `UserMatchingTest`, `GraphAnswerTest`. Upstream: https://github.com/RiskManagementGroup/keycloak-msg-api-user-federation

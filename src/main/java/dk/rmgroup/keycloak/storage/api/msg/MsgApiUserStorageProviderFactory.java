@@ -5,7 +5,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
-import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URL;
 import java.net.URLConnection;
@@ -351,6 +350,37 @@ public class MsgApiUserStorageProviderFactory
 
   private SynchronizationResult syncImpl(KeycloakSessionFactory sessionFactory, String realmId,
       UserStorageProviderModel model) {
+    return runSync(sessionFactory, realmId, model, directoryReader(model));
+  }
+
+  /** Reads the whole directory. A test can give its own answer here. */
+  interface DirectoryReader {
+    default String getToken() throws Exception {
+      return "";
+    }
+
+    List<MsgApiUser> getUsers(String token, GroupMapConfig groupMapConfig) throws Exception;
+  }
+
+  DirectoryReader directoryReader(UserStorageProviderModel model) {
+    return new DirectoryReader() {
+      @Override
+      public String getToken() throws Exception {
+        return getMsgApiToken(model.get(CONFIG_KEY_AUTHORITY), model.get(CONFIG_KEY_CLIENT_ID),
+            model.get(CONFIG_KEY_SECRET), model.get(CONFIG_KEY_SCOPE), model.get(CONFIG_KEY_VALIDATE_AUTHORITY, true));
+      }
+
+      @Override
+      public List<MsgApiUser> getUsers(String token, GroupMapConfig groupMapConfig) throws Exception {
+        return getMsgApiUsers(model.get(CONFIG_KEY_MSG_BASE_URL), token, groupMapConfig,
+            model.get(CONFIG_KEY_IMPORT_USERS_NOT_IN_MAPPED_GROUPS, false),
+            parseDomains(model.get(CONFIG_KEY_IMPORT_UPN_DOMAINS)));
+      }
+    };
+  }
+
+  SynchronizationResult runSync(KeycloakSessionFactory sessionFactory, String realmId,
+      UserStorageProviderModel model, DirectoryReader directory) {
     MsgAdminEventLogger adminEventLogger = new MsgAdminEventLogger(sessionFactory, realmId);
 
     KeycloakSession session = sessionFactory.create();
@@ -372,9 +402,7 @@ public class MsgApiUserStorageProviderFactory
     boolean hasImportFinished = false;
 
     try {
-      String token = getMsgApiToken(model.get(CONFIG_KEY_AUTHORITY), model.get(CONFIG_KEY_CLIENT_ID),
-          model.get(CONFIG_KEY_SECRET),
-          model.get(CONFIG_KEY_SCOPE), model.get(CONFIG_KEY_VALIDATE_AUTHORITY, true));
+      String token = directory.getToken();
 
       GroupMapConfig groupMapConfig = getGroupMapConfig(sessionFactory, realmId, model);
 
@@ -384,9 +412,7 @@ public class MsgApiUserStorageProviderFactory
       }
 
       try {
-        List<MsgApiUser> apiUsers = getMsgApiUsers(model.get(CONFIG_KEY_MSG_BASE_URL), token, groupMapConfig,
-            model.get(CONFIG_KEY_IMPORT_USERS_NOT_IN_MAPPED_GROUPS, false),
-            parseDomains(model.get(CONFIG_KEY_IMPORT_UPN_DOMAINS)));
+        List<MsgApiUser> apiUsers = directory.getUsers(token, groupMapConfig);
 
         try {
           String allowUpdateUpnDomainsCommaSeparated = model.get(CONFIG_KEY_ALLOW_UPDATE_UPN_DOMAINS);
@@ -614,10 +640,10 @@ public class MsgApiUserStorageProviderFactory
 
     Boolean onlyUseGroupsInGroupMap = fedModel.get(CONFIG_KEY_ONLY_USE_GROUPS_IN_GROUP_MAP, false);
 
+    final CopyOnWriteArrayList<UserModel> missingUsers = new CopyOnWriteArrayList<>();
+
     if (totalExistingUsers > 0) {
       int totalPagesExistingUsers = (int) Math.ceil((double) totalExistingUsers / USER_REMOVE_PAGE_SIZE);
-
-      CopyOnWriteArrayList<UserModel> usersToRemove = new CopyOnWriteArrayList<>();
 
       IntStream.range(0, totalPagesExistingUsers).parallel().forEach(page -> {
         KeycloakModelUtils.runJobInTransaction(sessionFactory, (KeycloakSession session) -> {
@@ -628,7 +654,7 @@ public class MsgApiUserStorageProviderFactory
           int maxResults = USER_REMOVE_PAGE_SIZE;
 
           try {
-            usersToRemove.addAll(userProvider
+            missingUsers.addAll(userProvider
                 .searchForUserStream(realm, new HashMap<>(), firstResult, maxResults)
                 .filter(u -> fedId.equals(u.getFederationLink()) && !apiUsersUpnSet.contains(u.getUsername()))
                 .collect(Collectors.toList()));
@@ -642,50 +668,31 @@ public class MsgApiUserStorageProviderFactory
           }
         });
       });
+    }
 
-      int totalUsersToRemove = usersToRemove.size();
-
-      if (totalUsersToRemove > 0) {
-        int totalPagesUsersToRemove = (int) Math.ceil((double) totalUsersToRemove / USER_REMOVE_PAGE_SIZE);
-        IntStream.range(0, totalPagesUsersToRemove).parallel().forEach(page -> {
-
+    for (final UserModel user : missingUsers) {
+      try {
+        if (removeMissingUsers) {
           KeycloakModelUtils.runJobInTransaction(sessionFactory, (KeycloakSession session) -> {
             RealmModel realm = session.realms().getRealm(realmId);
             session.getContext().setRealm(realm);
-            UserProvider userProvider = session.users();
-
-            int startIndex = page * USER_REMOVE_PAGE_SIZE;
-            int endIndex = Math.min(startIndex + USER_REMOVE_PAGE_SIZE, totalUsersToRemove);
-
-            List<UserModel> usersToRemovePage = usersToRemove.subList(startIndex, endIndex);
-
-            for (final UserModel user : usersToRemovePage) {
-              try {
-                if (removeMissingUsers) {
-                  userProvider.removeUser(realm, user);
-                  removedCount.incrementAndGet();
-                } else {
-                  // adoreal: a leaver keeps their user, groups and history; they just cannot sign in any more.
-                  // `user` was read in another transaction, so write through a fresh model in this one.
-                  UserModel leaver = userProvider.getUserById(realm, user.getId());
-                  if (leaver != null && leaver.isEnabled()) {
-                    leaver.setEnabled(false);
-                    session.sessions().removeUserSessions(realm, leaver);
-                    updatedCount.incrementAndGet();
-                  }
-                }
-              } catch (Exception e) {
-                logger.errorf(e,
-                    "Error removing non existing user with username '%s' in federation provider '%s'",
-                    user.getUsername(), fedModel.getName());
-                errors.add(String.format(
-                    "Error removing non existing user with username '%s' in federation provider '%s'. Exception:<br/>%s",
-                    user.getUsername(), fedModel.getName(), getErrorMessage(e)));
-                failedCount.incrementAndGet();
-              }
+            UserModel leaver = session.users().getUserById(realm, user.getId());
+            if (leaver != null) {
+              session.users().removeUser(realm, leaver);
             }
           });
-        });
+          removedCount.incrementAndGet();
+        } else if (disableUser(sessionFactory, realmId, user.getId())) {
+          updatedCount.incrementAndGet();
+        }
+      } catch (Exception e) {
+        logger.errorf(e,
+            "Error removing non existing user with username '%s' in federation provider '%s'",
+            user.getUsername(), fedModel.getName());
+        errors.add(String.format(
+            "Error removing non existing user with username '%s' in federation provider '%s'. Exception:<br/>%s",
+            user.getUsername(), fedModel.getName(), getErrorMessage(e)));
+        failedCount.incrementAndGet();
       }
     }
 
@@ -863,6 +870,21 @@ public class MsgApiUserStorageProviderFactory
     return new MsgApiUserResult(syncResult, errors);
   }
 
+  /** adoreal: a leaver keeps their user, groups and history; they just cannot sign in any more. */
+  private static boolean disableUser(KeycloakSessionFactory sessionFactory, String realmId, String userId) {
+    return KeycloakModelUtils.runJobInTransactionWithResult(sessionFactory, (KeycloakSession session) -> {
+      RealmModel realm = session.realms().getRealm(realmId);
+      session.getContext().setRealm(realm);
+      UserModel leaver = session.users().getUserById(realm, userId);
+      if (leaver == null || !leaver.isEnabled()) {
+        return false;
+      }
+      leaver.setEnabled(false);
+      session.sessions().removeUserSessions(realm, leaver);
+      return true;
+    });
+  }
+
   private static boolean apiUserEqualsLocalUser(MsgApiUser apiUser, UserModel existingLocalUser) {
     return existingLocalUser != null &&
         Objects.equals(apiUser.getUserPrincipalName(), existingLocalUser.getUsername()) &&
@@ -907,7 +929,7 @@ public class MsgApiUserStorageProviderFactory
     }
   }
 
-  private static List<JSONObject> fetchAllEntitiesFromMsgGetEndpoint(URL endpointUrl, String token)
+  static List<JSONObject> fetchAllEntitiesFromMsgGetEndpoint(URL endpointUrl, String token)
       throws Exception {
     List<JSONObject> odataObjects = new ArrayList<>();
     URL odataNextLink = endpointUrl;
@@ -918,12 +940,8 @@ public class MsgApiUserStorageProviderFactory
       odataObjects.addAll(IntStream.range(0, odataJsonArray.length()).mapToObj(odataJsonArray::getJSONObject)
           .collect(Collectors.toList()));
       if (odataJsonObject.has("@odata.nextLink")) {
-        try {
-          odataNextLink = new URL(odataJsonObject.getString("@odata.nextLink"));
-        } catch (MalformedURLException | JSONException e) {
-          odataNextLink = null;
-          logger.error("Unable to get @odata.nextLink", e);
-        }
+        // A broken link throws: the part that was read is not an answer.
+        odataNextLink = new URL(odataJsonObject.getString("@odata.nextLink"));
       } else {
         odataNextLink = null;
       }

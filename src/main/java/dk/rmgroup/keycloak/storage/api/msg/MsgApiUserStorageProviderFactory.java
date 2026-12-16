@@ -22,7 +22,6 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -88,8 +87,6 @@ public class MsgApiUserStorageProviderFactory
   protected final List<ProviderConfigProperty> configMetadata;
 
   private static final Logger logger = Logger.getLogger(MsgApiUserStorageProviderFactory.class);
-
-  private static final int USER_IMPORT_PAGE_SIZE = 100;
 
   public MsgApiUserStorageProviderFactory() {
     configMetadata = ProviderConfigurationBuilder.create()
@@ -651,19 +648,9 @@ public class MsgApiUserStorageProviderFactory
   private MsgApiUserResult importApiUsers(KeycloakSessionFactory sessionFactory, final String realmId,
       final ComponentModel fedModel, SyncPlan plan, List<MsgApiUser> apiUsers, List<String> allowUpdateUpnDomains,
       GroupMapConfig groupMapConfig, Boolean doNotOverrideMobileWithEmpty, boolean removeMissingUsers) {
-    final Map<String, GroupModel> groupMap = groupMapConfig.groupMap;
-    final List<GroupModel> groupsForUsersNotInMappedGroups = groupMapConfig.groupsForUsersNotInMappedGroups;
-
-    final String fedId = fedModel.getId();
-
     final List<String> errors = new ArrayList<>();
 
-    final AtomicInteger removedCount = new AtomicInteger(0);
-    final AtomicInteger addedCount = new AtomicInteger(0);
-    final AtomicInteger updatedCount = new AtomicInteger(0);
-    final AtomicInteger failedCount = new AtomicInteger(0);
-
-    Boolean onlyUseGroupsInGroupMap = fedModel.get(CONFIG_KEY_ONLY_USE_GROUPS_IN_GROUP_MAP, false);
+    final MsgSynchronizationResult syncResult = new MsgSynchronizationResult();
 
     for (final RealmUser user : plan.missing) {
       try {
@@ -676,9 +663,9 @@ public class MsgApiUserStorageProviderFactory
               session.users().removeUser(realm, leaver);
             }
           });
-          removedCount.incrementAndGet();
+          syncResult.increaseRemoved();
         } else if (disableUser(sessionFactory, realmId, user.id())) {
-          updatedCount.incrementAndGet();
+          syncResult.increaseUpdated();
         }
       } catch (Exception e) {
         logger.errorf(e,
@@ -687,182 +674,186 @@ public class MsgApiUserStorageProviderFactory
         errors.add(String.format(
             "Error removing non existing user with username '%s' in federation provider '%s'. Exception:<br/>%s",
             user.username(), fedModel.getName(), getErrorMessage(e)));
-        failedCount.incrementAndGet();
+        syncResult.increaseFailed();
       }
     }
 
-    int totalApiUsers = apiUsers.size();
+    for (final MsgApiUser apiUser : apiUsers) {
+      try {
+        // The commit can fail too, for example on an email that another user has, so the catch is outside of it.
+        syncResult.add(KeycloakModelUtils.runJobInTransactionWithResult(sessionFactory,
+            (KeycloakSession session) -> importApiUser(session, realmId, fedModel, apiUser, allowUpdateUpnDomains,
+                groupMapConfig, doNotOverrideMobileWithEmpty, errors)));
+      } catch (Exception e) {
+        logger.errorf(e, "Failed during import of user '%s' from Microsoft Graph API",
+            apiUser.getUserPrincipalName());
 
-    if (totalApiUsers > 0) {
-      int totalPages = (int) Math.ceil((double) totalApiUsers / USER_IMPORT_PAGE_SIZE);
-      IntStream.range(0, totalPages).parallel().forEach(page -> {
-        KeycloakModelUtils.runJobInTransaction(sessionFactory, (KeycloakSession session) -> {
-          RealmModel realm = session.realms().getRealm(realmId);
-          session.getContext().setRealm(realm);
-          UserProvider userProvider = session.users();
-
-          int startIndex = page * USER_IMPORT_PAGE_SIZE;
-          int endIndex = Math.min(startIndex + USER_IMPORT_PAGE_SIZE, totalApiUsers);
-
-          List<MsgApiUser> apiUsersPage = apiUsers.subList(startIndex, endIndex);
-
-          apiUsersPage.forEach(apiUser -> {
-            try {
-              UserModel importedUser;
-              UserModel existingLocalUser = userProvider.getUserByUsername(realm, apiUser.getUserPrincipalName());
-              if (existingLocalUser == null) {
-                importedUser = userProvider.addUser(realm, apiUser.getUserPrincipalName());
-              } else {
-                if (fedId.equals(existingLocalUser.getFederationLink())) {
-                  importedUser = existingLocalUser;
-                } else if (allowUpdateUpnDomains != null) {
-                  String upn = apiUser.getUserPrincipalName();
-                  if (allowUpdateUpnDomains.stream().noneMatch(domain -> upn.endsWith("@" + domain))) {
-                    logger.warnf(
-                        "User with userPrincipalName '%s' is not updated during sync as he already exists in Keycloak database but is not linked to federation provider '%s' and UPN domain does not match any of '%s'",
-                        apiUser.getUserPrincipalName(), fedModel.getName(), String.join(", ", allowUpdateUpnDomains));
-                    errors.add(String.format(
-                        "User with userPrincipalName '%s' is not updated during sync as he already exists in Keycloak database but is not linked to federation provider '%s' and UPN domain does not match any of '%s'",
-                        apiUser.getUserPrincipalName(), fedModel.getName(),
-                        String.join(", ", allowUpdateUpnDomains)));
-                    failedCount.incrementAndGet();
-                    return;
-                  }
-                  importedUser = existingLocalUser;
-                } else {
-                  logger.warnf(
-                      "User with userPrincipalName '%s' is not updated during sync as he already exists in Keycloak database but is not linked to federation provider '%s'",
-                      apiUser.getUserPrincipalName(), fedModel.getName());
-                  errors.add(String.format(
-                      "User with userPrincipalName '%s' is not updated during sync as he already exists in Keycloak database but is not linked to federation provider '%s'",
-                      apiUser.getUserPrincipalName(), fedModel.getName()));
-                  failedCount.incrementAndGet();
-                  return;
-                }
-              }
-
-              boolean attributesChanged = !apiUserEqualsLocalUser(apiUser, existingLocalUser);
-
-              if (attributesChanged) {
-                importedUser.setFederationLink(fedId);
-                importedUser.setEmail(apiUser.getMail());
-                importedUser.setEmailVerified(true);
-                importedUser.setFirstName(apiUser.getGivenName());
-                importedUser.setLastName(apiUser.getSurname());
-                String mobilePhone = apiUser.getMobilePhone();
-                if (!Strings.isNullOrEmpty(mobilePhone) || !doNotOverrideMobileWithEmpty) {
-                  importedUser.setSingleAttribute("mobile", mobilePhone);
-                }
-                importedUser.setEnabled(apiUser.getAccountEnabled());
-              }
-
-              boolean groupsChanged = false;
-
-              Set<String> apiUserGroups = apiUser.getGroups();
-
-              HashSet<String> groupIds = new HashSet<>();
-
-              HashSet<String> groupMapGroupIds = new HashSet<>();
-
-              if (groupMap != null && !groupMap.isEmpty()) {
-                for (GroupModel group : groupMap.values()) {
-                  groupMapGroupIds.add(group.getId());
-                }
-
-                for (GroupModel g : groupsForUsersNotInMappedGroups) {
-                  groupMapGroupIds.add(g.getId());
-                }
-              }
-
-              if (groupMap != null && !groupMap.isEmpty() && apiUserGroups != null && !apiUserGroups.isEmpty()) {
-                for (String apiUserGroup : apiUserGroups) {
-                  if (groupMap.containsKey(apiUserGroup)) {
-                    GroupModel kcGroup = groupMap.get(apiUserGroup);
-                    groupIds.add(kcGroup.getId());
-                    if (!importedUser.isMemberOf(kcGroup)) {
-                      groupsChanged = true;
-                      importedUser.joinGroup(kcGroup);
-                    }
-                  }
-                }
-                List<GroupModel> groupsToLeave = importedUser.getGroupsStream().filter(g -> {
-                  if (onlyUseGroupsInGroupMap) {
-                    return groupMapGroupIds.contains(g.getId()) && !groupIds.contains(g.getId());
-                  } else {
-                    return !groupIds.contains(g.getId());
-                  }
-                }).collect(Collectors.toList());
-
-                if (!groupsToLeave.isEmpty()) {
-                  groupsChanged = true;
-                  groupsToLeave.forEach(importedUser::leaveGroup);
-                }
-              } else {
-                if ((apiUserGroups == null || apiUserGroups.isEmpty())
-                    && !groupsForUsersNotInMappedGroups.isEmpty()) {
-                  for (GroupModel g : groupsForUsersNotInMappedGroups) {
-                    groupIds.add(g.getId());
-                    if (!importedUser.isMemberOf(g)) {
-                      groupsChanged = true;
-                      importedUser.joinGroup(g);
-                    }
-                  }
-                  List<GroupModel> groupsToLeave = importedUser.getGroupsStream().filter(g -> {
-                    if (onlyUseGroupsInGroupMap) {
-                      return groupMapGroupIds.contains(g.getId()) && !groupIds.contains(g.getId());
-                    } else {
-                      return !groupIds.contains(g.getId());
-                    }
-                  }).collect(Collectors.toList());
-
-                  if (!groupsToLeave.isEmpty()) {
-                    groupsChanged = true;
-                    groupsToLeave.forEach(importedUser::leaveGroup);
-                  }
-                } else {
-                  List<GroupModel> groupsToLeave = importedUser.getGroupsStream().filter(g -> {
-                    if (onlyUseGroupsInGroupMap) {
-                      return groupMapGroupIds.contains(g.getId());
-                    } else {
-                      return true;
-                    }
-                  }).collect(Collectors.toList());
-
-                  if (!groupsToLeave.isEmpty()) {
-                    groupsChanged = true;
-                    groupsToLeave.forEach(importedUser::leaveGroup);
-                  }
-                }
-              }
-
-              if (existingLocalUser == null) {
-                addedCount.incrementAndGet();
-              } else if (attributesChanged || groupsChanged) {
-                updatedCount.incrementAndGet();
-              }
-            } catch (Exception e) {
-              logger.errorf(e, "Failed during import of user '%s' from Microsoft Graph API",
-                  apiUser.getUserPrincipalName());
-
-              errors.add(String.format(
-                  "Failed during import of user '%s' from Microsoft Graph API. Exception:<br/>%s",
-                  apiUser.getUserPrincipalName(), getErrorMessage(e)));
-              failedCount.incrementAndGet();
-            }
-          });
-        });
-      });
+        errors.add(String.format(
+            "Failed during import of user '%s' from Microsoft Graph API. Exception:<br/>%s",
+            apiUser.getUserPrincipalName(), getErrorMessage(e)));
+        syncResult.increaseFailed();
+      }
     }
 
-    final MsgSynchronizationResult syncResult = new MsgSynchronizationResult();
-
-    syncResult.setFailed(failedCount.get());
-    syncResult.setAdded(addedCount.get());
-    syncResult.setUpdated(updatedCount.get());
-    syncResult.setRemoved(removedCount.get());
-    syncResult.setFetched(totalApiUsers);
+    syncResult.setFetched(apiUsers.size());
 
     return new MsgApiUserResult(syncResult, errors);
+  }
+
+  /** Imports one person in the transaction of the session, and counts what it did. */
+  private SynchronizationResult importApiUser(KeycloakSession session, String realmId, ComponentModel fedModel,
+      MsgApiUser apiUser, List<String> allowUpdateUpnDomains, GroupMapConfig groupMapConfig,
+      boolean doNotOverrideMobileWithEmpty, List<String> errors) {
+    final SynchronizationResult result = new SynchronizationResult();
+    final String fedId = fedModel.getId();
+    RealmModel realm = session.realms().getRealm(realmId);
+    session.getContext().setRealm(realm);
+    UserProvider userProvider = session.users();
+
+    UserModel importedUser;
+    UserModel existingLocalUser = userProvider.getUserByUsername(realm, apiUser.getUserPrincipalName());
+    if (existingLocalUser == null) {
+      importedUser = userProvider.addUser(realm, apiUser.getUserPrincipalName());
+    } else {
+      if (fedId.equals(existingLocalUser.getFederationLink())) {
+        importedUser = existingLocalUser;
+      } else if (allowUpdateUpnDomains != null) {
+        String upn = apiUser.getUserPrincipalName();
+        if (allowUpdateUpnDomains.stream().noneMatch(domain -> upn.endsWith("@" + domain))) {
+          logger.warnf(
+              "User with userPrincipalName '%s' is not updated during sync as he already exists in Keycloak database but is not linked to federation provider '%s' and UPN domain does not match any of '%s'",
+              apiUser.getUserPrincipalName(), fedModel.getName(), String.join(", ", allowUpdateUpnDomains));
+          errors.add(String.format(
+              "User with userPrincipalName '%s' is not updated during sync as he already exists in Keycloak database but is not linked to federation provider '%s' and UPN domain does not match any of '%s'",
+              apiUser.getUserPrincipalName(), fedModel.getName(),
+              String.join(", ", allowUpdateUpnDomains)));
+          result.increaseFailed();
+          return result;
+        }
+        importedUser = existingLocalUser;
+      } else {
+        logger.warnf(
+            "User with userPrincipalName '%s' is not updated during sync as he already exists in Keycloak database but is not linked to federation provider '%s'",
+            apiUser.getUserPrincipalName(), fedModel.getName());
+        errors.add(String.format(
+            "User with userPrincipalName '%s' is not updated during sync as he already exists in Keycloak database but is not linked to federation provider '%s'",
+            apiUser.getUserPrincipalName(), fedModel.getName()));
+        result.increaseFailed();
+        return result;
+      }
+    }
+
+    boolean attributesChanged = !apiUserEqualsLocalUser(apiUser, existingLocalUser);
+
+    if (attributesChanged) {
+      importedUser.setFederationLink(fedId);
+      importedUser.setEmail(apiUser.getMail());
+      importedUser.setEmailVerified(true);
+      importedUser.setFirstName(apiUser.getGivenName());
+      importedUser.setLastName(apiUser.getSurname());
+      String mobilePhone = apiUser.getMobilePhone();
+      if (!Strings.isNullOrEmpty(mobilePhone) || !doNotOverrideMobileWithEmpty) {
+        importedUser.setSingleAttribute("mobile", mobilePhone);
+      }
+      importedUser.setEnabled(apiUser.getAccountEnabled());
+    }
+
+    boolean groupsChanged = updateGroups(importedUser, apiUser, groupMapConfig,
+        fedModel.get(CONFIG_KEY_ONLY_USE_GROUPS_IN_GROUP_MAP, false));
+
+    if (existingLocalUser == null) {
+      result.increaseAdded();
+    } else if (attributesChanged || groupsChanged) {
+      result.increaseUpdated();
+    }
+
+    return result;
+  }
+
+  private static boolean updateGroups(UserModel importedUser, MsgApiUser apiUser, GroupMapConfig groupMapConfig,
+      boolean onlyUseGroupsInGroupMap) {
+    final Map<String, GroupModel> groupMap = groupMapConfig.groupMap;
+    final List<GroupModel> groupsForUsersNotInMappedGroups = groupMapConfig.groupsForUsersNotInMappedGroups;
+    final Set<String> apiUserGroups = apiUser.getGroups();
+
+    boolean groupsChanged = false;
+
+    HashSet<String> groupIds = new HashSet<>();
+
+    HashSet<String> groupMapGroupIds = new HashSet<>();
+
+    if (groupMap != null && !groupMap.isEmpty()) {
+      for (GroupModel group : groupMap.values()) {
+        groupMapGroupIds.add(group.getId());
+      }
+
+      for (GroupModel g : groupsForUsersNotInMappedGroups) {
+        groupMapGroupIds.add(g.getId());
+      }
+    }
+
+    if (groupMap != null && !groupMap.isEmpty() && apiUserGroups != null && !apiUserGroups.isEmpty()) {
+      for (String apiUserGroup : apiUserGroups) {
+        if (groupMap.containsKey(apiUserGroup)) {
+          GroupModel kcGroup = groupMap.get(apiUserGroup);
+          groupIds.add(kcGroup.getId());
+          if (!importedUser.isMemberOf(kcGroup)) {
+            groupsChanged = true;
+            importedUser.joinGroup(kcGroup);
+          }
+        }
+      }
+      List<GroupModel> groupsToLeave = importedUser.getGroupsStream().filter(g -> {
+        if (onlyUseGroupsInGroupMap) {
+          return groupMapGroupIds.contains(g.getId()) && !groupIds.contains(g.getId());
+        } else {
+          return !groupIds.contains(g.getId());
+        }
+      }).collect(Collectors.toList());
+
+      if (!groupsToLeave.isEmpty()) {
+        groupsChanged = true;
+        groupsToLeave.forEach(importedUser::leaveGroup);
+      }
+    } else {
+      if ((apiUserGroups == null || apiUserGroups.isEmpty())
+          && !groupsForUsersNotInMappedGroups.isEmpty()) {
+        for (GroupModel g : groupsForUsersNotInMappedGroups) {
+          groupIds.add(g.getId());
+          if (!importedUser.isMemberOf(g)) {
+            groupsChanged = true;
+            importedUser.joinGroup(g);
+          }
+        }
+        List<GroupModel> groupsToLeave = importedUser.getGroupsStream().filter(g -> {
+          if (onlyUseGroupsInGroupMap) {
+            return groupMapGroupIds.contains(g.getId()) && !groupIds.contains(g.getId());
+          } else {
+            return !groupIds.contains(g.getId());
+          }
+        }).collect(Collectors.toList());
+
+        if (!groupsToLeave.isEmpty()) {
+          groupsChanged = true;
+          groupsToLeave.forEach(importedUser::leaveGroup);
+        }
+      } else {
+        List<GroupModel> groupsToLeave = importedUser.getGroupsStream().filter(g -> {
+          if (onlyUseGroupsInGroupMap) {
+            return groupMapGroupIds.contains(g.getId());
+          } else {
+            return true;
+          }
+        }).collect(Collectors.toList());
+
+        if (!groupsToLeave.isEmpty()) {
+          groupsChanged = true;
+          groupsToLeave.forEach(importedUser::leaveGroup);
+        }
+      }
+    }
+
+    return groupsChanged;
   }
 
   /** adoreal: a leaver keeps their user, groups and history; they just cannot sign in any more. */

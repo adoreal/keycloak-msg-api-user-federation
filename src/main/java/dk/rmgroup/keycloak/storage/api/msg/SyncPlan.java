@@ -18,7 +18,11 @@ import com.google.common.base.Strings;
 final class SyncPlan {
 
   /** A user of the realm. Linked means that this provider manages it. */
-  record RealmUser(String id, String username, boolean enabled, boolean linked) {
+  record RealmUser(String id, String username, String objectId, boolean enabled, boolean linked) {
+  }
+
+  /** A person, the user they are (null for a new one), and why they may not be imported (null when they may). */
+  record Match(MsgApiUser person, RealmUser user, String refusal) {
   }
 
   /** A sync may not disable more people than both numbers allow. */
@@ -47,6 +51,7 @@ final class SyncPlan {
     }
   }
 
+  final List<Match> matches;
   /** Linked users whom the answer is missing, enabled or not. */
   final List<RealmUser> missing;
   private final boolean emptyAnswer;
@@ -57,6 +62,15 @@ final class SyncPlan {
       boolean removeMissingUsers) {
     Map<String, MsgApiUser> peopleByName = people.stream()
         .collect(Collectors.toMap(MsgApiUser::getUserPrincipalName, Function.identity(), (a, b) -> a));
+    Map<String, RealmUser> usersByName = users.stream()
+        .collect(Collectors.toMap(RealmUser::username, Function.identity()));
+    matches = people.stream().map(person -> {
+      RealmUser user = usersByName.get(person.getUserPrincipalName());
+      boolean refused = user != null && !user.linked()
+          && !isTakeoverAllowed(person.getUserPrincipalName(), takeoverDomains);
+      return new Match(person, user,
+          refused ? "the user that matches is not linked to this provider, and no takeover domain allows it" : null);
+    }).collect(Collectors.toList());
     missing = users.stream().filter(u -> u.linked() && !peopleByName.containsKey(u.username()))
         .collect(Collectors.toList());
     // A removal deletes a user that is already disabled too, so it counts as well.
@@ -70,7 +84,11 @@ final class SyncPlan {
         .filter(person -> person == null || !person.getAccountEnabled()).count();
   }
 
-  static boolean isTakeoverAllowed(String userPrincipalName, List<String> takeoverDomains) {
+  static boolean hasId(RealmUser user) {
+    return !Strings.isNullOrEmpty(user.objectId());
+  }
+
+  private static boolean isTakeoverAllowed(String userPrincipalName, List<String> takeoverDomains) {
     return takeoverDomains != null && takeoverDomains.stream().anyMatch(d -> userPrincipalName.endsWith("@" + d));
   }
 

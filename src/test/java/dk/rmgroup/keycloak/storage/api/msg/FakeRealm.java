@@ -18,6 +18,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import org.keycloak.events.EventListenerProvider;
@@ -44,6 +45,7 @@ import org.keycloak.storage.user.SynchronizationResult;
 /** A realm in memory. A session stages its writes and commits them in close(), as Keycloak does. */
 class FakeRealm {
   static final String LINK = "directory-entry";
+  static final String OBJECT_ID = "@microsoftObjectId";
 
   Map<String, Map<String, Object>> users = new TreeMap<>();
   final List<MsgApiUser> answer = new ArrayList<>();
@@ -58,7 +60,11 @@ class FakeRealm {
     }
   };
   final List<String> signedOut = new CopyOnWriteArrayList<>();
+  final AtomicInteger reads = new AtomicInteger();
   boolean unreadable;
+  /** Runs once, between the first read of the users and the first write. */
+  Runnable afterFirstRead = () -> {
+  };
 
   private final RealmModel realm = mock(RealmModel.class);
 
@@ -80,11 +86,14 @@ class FakeRealm {
     when(sessions.create()).thenAnswer(i -> open());
   }
 
-  /** Adds a user that equals the person of the same name, and gives its id. */
+  /** Adds a user that equals the person of the same name, and gives its id. Only a linked user has an object id. */
   String user(String name, boolean enabled, String link) {
     users.put(name, new HashMap<>(Map.of("Username", mail(name), "Email", mail(name), "FirstName", name,
         "LastName", "Test", "@mobile", "", "Enabled", enabled, "Groups", Set.of())));
     users.get(name).put("FederationLink", link);
+    if (link != null) {
+      users.get(name).put(OBJECT_ID, "id-" + name);
+    }
     return name;
   }
 
@@ -101,7 +110,11 @@ class FakeRealm {
   }
 
   static MsgApiUser person(String name, boolean enabled) {
-    return new MsgApiUser(mail(name), mail(name), name, "Test", "", enabled);
+    return new MsgApiUser("id-" + name, mail(name), mail(name), name, "Test", "", enabled);
+  }
+
+  static MsgApiUser person(String id, String signInName, String email, boolean enabled) {
+    return new MsgApiUser(id, mail(signInName), mail(email), "ann", "Test", "", enabled);
   }
 
   SynchronizationResult sync() {
@@ -185,14 +198,15 @@ class FakeRealm {
           if (unreadable && local) {
             throw new IllegalStateException("no connection");
           }
-          return unreadable ? Stream.empty() : staged.keySet().stream().map(id -> user(id, staged, touched));
-        case "getUsersCount":
-          return staged.size();
+          if (reads.incrementAndGet() == 1) {
+            afterFirstRead.run();
+          }
+          return unreadable && !local ? Stream.empty() : staged.keySet().stream().map(id -> user(id, staged, touched));
         case "getUserById":
           return staged.get(i.getArgument(1)) == null ? null : user(i.getArgument(1), staged, touched);
         case "getUserByUsername":
-          return staged.keySet().stream().filter(id -> i.getArgument(1).equals(staged.get(id).get("Username")))
-              .findFirst().map(id -> user(id, staged, touched)).orElse(null);
+        case "getUserByEmail":
+          throw new AssertionError("The import has to use the plan");
         case "addUser":
           String name = i.getArgument(1);
           String id = "new " + name;

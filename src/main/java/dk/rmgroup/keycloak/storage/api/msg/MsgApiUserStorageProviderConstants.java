@@ -24,4 +24,6 @@ public final class MsgApiUserStorageProviderConstants {
     public static final String CONFIG_KEY_VALIDATE_AUTHORITY = "validateAuthority";
     public static final String CONFIG_KEY_DISABLE_LIMIT_PERCENT = "disableLimitPercent";
     public static final String CONFIG_KEY_DISABLE_LIMIT_FLOOR = "disableLimitFloor";
+    /** The user attribute that holds the Microsoft object id. */
+    public static final String ATTRIBUTE_OBJECT_ID = "microsoftObjectId";
 }

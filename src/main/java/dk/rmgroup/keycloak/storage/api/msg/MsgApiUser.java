@@ -5,6 +5,7 @@ import java.util.Optional;
 import java.util.Set;
 
 public class MsgApiUser {
+  private final String id;
   private final String userPrincipalName;
   private final String mail;
   private final String givenName;
@@ -13,8 +14,9 @@ public class MsgApiUser {
   private final boolean accountEnabled;
   private final Set<String> groups;
 
-  public MsgApiUser(String userPrincipalName, String mail, String givenName, String surname, String mobilePhone,
-      boolean accountEnabled) {
+  public MsgApiUser(String id, String userPrincipalName, String mail, String givenName, String surname,
+      String mobilePhone, boolean accountEnabled) {
+    this.id = id;
     this.userPrincipalName = Optional.ofNullable(userPrincipalName).map(String::toLowerCase).orElse(userPrincipalName);
     this.mail = Optional.ofNullable(mail).map(String::toLowerCase).orElse(mail);
     this.givenName = givenName;
@@ -22,6 +24,11 @@ public class MsgApiUser {
     this.mobilePhone = mobilePhone;
     this.accountEnabled = accountEnabled;
     this.groups = new HashSet<>();
+  }
+
+  /** The Microsoft object id, which stays the same when the person is renamed. */
+  public String getId() {
+    return id;
   }
 
   public String getUserPrincipalName() {

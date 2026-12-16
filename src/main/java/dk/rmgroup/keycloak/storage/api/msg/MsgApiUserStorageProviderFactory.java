@@ -38,7 +38,6 @@ import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.KeycloakSessionFactory;
 import org.keycloak.models.RealmModel;
 import org.keycloak.models.UserModel;
-import org.keycloak.models.UserProvider;
 import org.keycloak.models.utils.KeycloakModelUtils;
 import org.keycloak.provider.ProviderConfigProperty;
 import org.keycloak.provider.ProviderConfigurationBuilder;
@@ -58,6 +57,7 @@ import com.microsoft.aad.msal4j.IAuthenticationResult;
 
 import dk.rmgroup.keycloak.storage.api.msg.SyncPlan.RealmUser;
 
+import static dk.rmgroup.keycloak.storage.api.msg.MsgApiUserStorageProviderConstants.ATTRIBUTE_OBJECT_ID;
 import static dk.rmgroup.keycloak.storage.api.msg.MsgApiUserStorageProviderConstants.CONFIG_DEFAULT_AUTHORITY;
 import static dk.rmgroup.keycloak.storage.api.msg.MsgApiUserStorageProviderConstants.CONFIG_DEFAULT_MSG_URL;
 import static dk.rmgroup.keycloak.storage.api.msg.MsgApiUserStorageProviderConstants.CONFIG_DEFAULT_SCOPE;
@@ -87,6 +87,8 @@ public class MsgApiUserStorageProviderFactory
   protected final List<ProviderConfigProperty> configMetadata;
 
   private static final Logger logger = Logger.getLogger(MsgApiUserStorageProviderFactory.class);
+
+  private static final String GRAPH_USER_FIELDS = "id,userPrincipalName,mail,givenName,surname,mobilePhone,accountEnabled,userType";
 
   public MsgApiUserStorageProviderFactory() {
     configMetadata = ProviderConfigurationBuilder.create()
@@ -453,8 +455,8 @@ public class MsgApiUserStorageProviderFactory
             throw new IllegalStateException(refusal);
           }
 
-          MsgApiUserResult result = importApiUsers(sessionFactory, realmId, model, plan, apiUsers, allowUpdateUpnDomains,
-              groupMapConfig, doNotOverrideMobileWithEmpty, removeMissingUsers);
+          MsgApiUserResult result = importApiUsers(sessionFactory, realmId, model, plan, apiUsers.size(), groupMapConfig,
+              doNotOverrideMobileWithEmpty, removeMissingUsers);
 
           synchronizationResult = result.synchronizationResult;
           errors = result.errors;
@@ -640,14 +642,15 @@ public class MsgApiUserStorageProviderFactory
       session.getContext().setRealm(realm);
       return UserStoragePrivateUtil.userLocalStorage(session)
           .searchForUserStream(realm, Map.of(UserModel.INCLUDE_SERVICE_ACCOUNT, "false"), null, null)
-          .map(u -> new RealmUser(u.getId(), u.getUsername(), u.isEnabled(), fedId.equals(u.getFederationLink())))
+          .map(u -> new RealmUser(u.getId(), u.getUsername(), u.getFirstAttribute(ATTRIBUTE_OBJECT_ID), u.isEnabled(),
+              fedId.equals(u.getFederationLink())))
           .collect(Collectors.toList());
     });
   }
 
   private MsgApiUserResult importApiUsers(KeycloakSessionFactory sessionFactory, final String realmId,
-      final ComponentModel fedModel, SyncPlan plan, List<MsgApiUser> apiUsers, List<String> allowUpdateUpnDomains,
-      GroupMapConfig groupMapConfig, Boolean doNotOverrideMobileWithEmpty, boolean removeMissingUsers) {
+      final ComponentModel fedModel, SyncPlan plan, int fetched, GroupMapConfig groupMapConfig,
+      Boolean doNotOverrideMobileWithEmpty, boolean removeMissingUsers) {
     final List<String> errors = new ArrayList<>();
 
     final MsgSynchronizationResult syncResult = new MsgSynchronizationResult();
@@ -678,75 +681,87 @@ public class MsgApiUserStorageProviderFactory
       }
     }
 
-    for (final MsgApiUser apiUser : apiUsers) {
-      try {
-        // The commit can fail too, for example on an email that another user has, so the catch is outside of it.
-        syncResult.add(KeycloakModelUtils.runJobInTransactionWithResult(sessionFactory,
-            (KeycloakSession session) -> importApiUser(session, realmId, fedModel, apiUser, allowUpdateUpnDomains,
-                groupMapConfig, doNotOverrideMobileWithEmpty, errors)));
-      } catch (Exception e) {
-        logger.errorf(e, "Failed during import of user '%s' from Microsoft Graph API",
-            apiUser.getUserPrincipalName());
-
-        errors.add(String.format(
-            "Failed during import of user '%s' from Microsoft Graph API. Exception:<br/>%s",
-            apiUser.getUserPrincipalName(), getErrorMessage(e)));
-        syncResult.increaseFailed();
-      }
+    for (final SyncPlan.Match match : plan.matches) {
+      importMatch(sessionFactory, realmId, fedModel, match, groupMapConfig, doNotOverrideMobileWithEmpty, syncResult,
+          errors);
     }
 
-    syncResult.setFetched(apiUsers.size());
+    syncResult.setFetched(fetched);
+    try {
+      syncResult.setLinkedUsersWithoutObjectId((int) readRealmUsers(sessionFactory, realmId, fedModel.getId()).stream()
+          .filter(u -> u.linked() && !SyncPlan.hasId(u)).count());
+    } catch (Exception e) {
+      // Every write is done, so the sync is finished. The event gives the number as unknown.
+      logger.errorf(e, "Cannot count the linked users without an object id for federation provider '%s'",
+          fedModel.getName());
+    }
 
     return new MsgApiUserResult(syncResult, errors);
   }
 
-  /** Imports one person in the transaction of the session, and counts what it did. */
-  private SynchronizationResult importApiUser(KeycloakSession session, String realmId, ComponentModel fedModel,
-      MsgApiUser apiUser, List<String> allowUpdateUpnDomains, GroupMapConfig groupMapConfig,
-      boolean doNotOverrideMobileWithEmpty, List<String> errors) {
-    final SynchronizationResult result = new SynchronizationResult();
+  /**
+   * Does what the plan says for one person. The disable has its own transaction, before the other changes: a name or
+   * an email that another user has makes the second transaction fail, also at its commit, and the disable stays.
+   */
+  private void importMatch(KeycloakSessionFactory sessionFactory, String realmId, ComponentModel fedModel,
+      SyncPlan.Match match, GroupMapConfig groupMapConfig, boolean doNotOverrideMobileWithEmpty,
+      SynchronizationResult syncResult, List<String> errors) {
+    final MsgApiUser apiUser = match.person();
+    final RealmUser user = match.user();
+
+    if (match.refusal() != null) {
+      String message = String.format("User with userPrincipalName '%s' is not imported by federation provider '%s': %s",
+          apiUser.getUserPrincipalName(), fedModel.getName(), match.refusal());
+      logger.warn(message);
+      errors.add(message);
+      syncResult.increaseFailed();
+      return;
+    }
+
+    boolean changed = false;
+    try {
+      if (user != null && !apiUser.getAccountEnabled()) {
+        changed = disableUser(sessionFactory, realmId, user.id());
+      }
+      changed |= KeycloakModelUtils.runJobInTransactionWithResult(sessionFactory, (KeycloakSession session) ->
+          importApiUser(session, realmId, fedModel, match, groupMapConfig, doNotOverrideMobileWithEmpty));
+      if (user == null) {
+        syncResult.increaseAdded();
+      }
+    } catch (Exception e) {
+      logger.errorf(e, "Failed during import of user '%s' from Microsoft Graph API",
+          apiUser.getUserPrincipalName());
+
+      errors.add(String.format(
+          "Failed during import of user '%s' from Microsoft Graph API. Exception:<br/>%s",
+          apiUser.getUserPrincipalName(), getErrorMessage(e)));
+      syncResult.increaseFailed();
+    }
+
+    if (user != null && changed) {
+      syncResult.increaseUpdated();
+    }
+  }
+
+  /** Writes one person in the transaction of the session, to the user that the plan gives. Says if that changed it. */
+  private static boolean importApiUser(KeycloakSession session, String realmId, ComponentModel fedModel,
+      SyncPlan.Match match, GroupMapConfig groupMapConfig, boolean doNotOverrideMobileWithEmpty) {
+    final MsgApiUser apiUser = match.person();
     final String fedId = fedModel.getId();
     RealmModel realm = session.realms().getRealm(realmId);
     session.getContext().setRealm(realm);
-    UserProvider userProvider = session.users();
 
-    UserModel importedUser;
-    UserModel existingLocalUser = userProvider.getUserByUsername(realm, apiUser.getUserPrincipalName());
-    if (existingLocalUser == null) {
-      importedUser = userProvider.addUser(realm, apiUser.getUserPrincipalName());
-    } else {
-      if (fedId.equals(existingLocalUser.getFederationLink())) {
-        importedUser = existingLocalUser;
-      } else if (allowUpdateUpnDomains != null) {
-        String upn = apiUser.getUserPrincipalName();
-        if (allowUpdateUpnDomains.stream().noneMatch(domain -> upn.endsWith("@" + domain))) {
-          logger.warnf(
-              "User with userPrincipalName '%s' is not updated during sync as he already exists in Keycloak database but is not linked to federation provider '%s' and UPN domain does not match any of '%s'",
-              apiUser.getUserPrincipalName(), fedModel.getName(), String.join(", ", allowUpdateUpnDomains));
-          errors.add(String.format(
-              "User with userPrincipalName '%s' is not updated during sync as he already exists in Keycloak database but is not linked to federation provider '%s' and UPN domain does not match any of '%s'",
-              apiUser.getUserPrincipalName(), fedModel.getName(),
-              String.join(", ", allowUpdateUpnDomains)));
-          result.increaseFailed();
-          return result;
-        }
-        importedUser = existingLocalUser;
-      } else {
-        logger.warnf(
-            "User with userPrincipalName '%s' is not updated during sync as he already exists in Keycloak database but is not linked to federation provider '%s'",
-            apiUser.getUserPrincipalName(), fedModel.getName());
-        errors.add(String.format(
-            "User with userPrincipalName '%s' is not updated during sync as he already exists in Keycloak database but is not linked to federation provider '%s'",
-            apiUser.getUserPrincipalName(), fedModel.getName()));
-        result.increaseFailed();
-        return result;
-      }
+    UserModel importedUser = match.user() == null ? session.users().addUser(realm, apiUser.getUserPrincipalName())
+        : session.users().getUserById(realm, match.user().id());
+    if (importedUser == null) {
+      throw new IllegalStateException("The user was removed during the synchronization");
     }
 
-    boolean attributesChanged = !apiUserEqualsLocalUser(apiUser, existingLocalUser);
+    boolean attributesChanged = !apiUserEqualsLocalUser(apiUser, importedUser, fedId, doNotOverrideMobileWithEmpty);
 
     if (attributesChanged) {
       importedUser.setFederationLink(fedId);
+      importedUser.setSingleAttribute(ATTRIBUTE_OBJECT_ID, apiUser.getId());
       importedUser.setEmail(apiUser.getMail());
       importedUser.setEmailVerified(true);
       importedUser.setFirstName(apiUser.getGivenName());
@@ -761,13 +776,7 @@ public class MsgApiUserStorageProviderFactory
     boolean groupsChanged = updateGroups(importedUser, apiUser, groupMapConfig,
         fedModel.get(CONFIG_KEY_ONLY_USE_GROUPS_IN_GROUP_MAP, false));
 
-    if (existingLocalUser == null) {
-      result.increaseAdded();
-    } else if (attributesChanged || groupsChanged) {
-      result.increaseUpdated();
-    }
-
-    return result;
+    return attributesChanged || groupsChanged;
   }
 
   private static boolean updateGroups(UserModel importedUser, MsgApiUser apiUser, GroupMapConfig groupMapConfig,
@@ -871,14 +880,22 @@ public class MsgApiUserStorageProviderFactory
     });
   }
 
-  private static boolean apiUserEqualsLocalUser(MsgApiUser apiUser, UserModel existingLocalUser) {
-    return existingLocalUser != null &&
-        Objects.equals(apiUser.getUserPrincipalName(), existingLocalUser.getUsername()) &&
-        Objects.equals(apiUser.getMail(), existingLocalUser.getEmail()) &&
-        Objects.equals(apiUser.getGivenName(), existingLocalUser.getFirstName()) &&
-        Objects.equals(apiUser.getSurname(), existingLocalUser.getLastName()) &&
-        Objects.equals(apiUser.getMobilePhone(), existingLocalUser.getFirstAttribute("mobile")) &&
-        apiUser.getAccountEnabled() == existingLocalUser.isEnabled();
+  private static boolean apiUserEqualsLocalUser(MsgApiUser apiUser, UserModel localUser, String fedId,
+      boolean doNotOverrideMobileWithEmpty) {
+    return fedId.equals(localUser.getFederationLink()) &&
+        equalText(apiUser.getId(), localUser.getFirstAttribute(ATTRIBUTE_OBJECT_ID)) &&
+        Objects.equals(apiUser.getUserPrincipalName(), localUser.getUsername()) &&
+        Objects.equals(apiUser.getMail(), localUser.getEmail()) &&
+        equalText(apiUser.getGivenName(), localUser.getFirstName()) &&
+        equalText(apiUser.getSurname(), localUser.getLastName()) &&
+        (equalText(apiUser.getMobilePhone(), localUser.getFirstAttribute("mobile"))
+            || doNotOverrideMobileWithEmpty && Strings.isNullOrEmpty(apiUser.getMobilePhone())) &&
+        apiUser.getAccountEnabled() == localUser.isEnabled();
+  }
+
+  /** The directory gives an empty text where the realm can hold no value, and that is no change. */
+  private static boolean equalText(String directoryValue, String realmValue) {
+    return Strings.nullToEmpty(directoryValue).equals(Strings.nullToEmpty(realmValue));
   }
 
   private static String getMsgApiToken(String authority, String clientId, String secret, String scope,
@@ -999,7 +1016,7 @@ public class MsgApiUserStorageProviderFactory
     return groupIdsAndMapKeys;
   }
 
-  private static List<MsgApiUser> getMsgApiUsers(String msgBaseUrl, String token, GroupMapConfig groupMapConfig,
+  static List<MsgApiUser> getMsgApiUsers(String msgBaseUrl, String token, GroupMapConfig groupMapConfig,
       boolean importUsersNotInMappedGroups, List<String> importUpnDomains)
       throws Exception {
     final Map<String, GroupModel> groupMap = groupMapConfig.groupMap;
@@ -1013,8 +1030,7 @@ public class MsgApiUserStorageProviderFactory
       groupIdsAndMapKeys.forEach((groupId, groupMapKey) -> {
         try {
           URL transitiveMembersUrl = baseUri.resolve(String.format(
-              "./groups/%s/transitiveMembers?$top=999&$select=userPrincipalName,mail,givenName,surname,mobilePhone,accountEnabled,userType",
-              groupId)).toURL();
+              "./groups/%s/transitiveMembers?$top=999&$select=%s", groupId, GRAPH_USER_FIELDS)).toURL();
 
           List<JSONObject> users = fetchAllEntitiesFromMsgGetEndpoint(transitiveMembersUrl, token)
               .stream()
@@ -1029,7 +1045,7 @@ public class MsgApiUserStorageProviderFactory
             if (usersMap.containsKey(userPrincipalName)) {
               user = usersMap.get(userPrincipalName);
             } else {
-              user = new MsgApiUser(userPrincipalName, u.getString("mail"), u.optString("givenName"),
+              user = new MsgApiUser(u.optString("id"), userPrincipalName, u.getString("mail"), u.optString("givenName"),
                   u.optString("surname"), u.optString("mobilePhone"), u.optBoolean("accountEnabled", false));
               usersMap.put(userPrincipalName, user);
             }
@@ -1045,7 +1061,7 @@ public class MsgApiUserStorageProviderFactory
 
     if (importUsersNotInMappedGroups) {
       URL usersUrl = baseUri
-          .resolve("./users?$top=999&$select=userPrincipalName,mail,givenName,surname,mobilePhone,accountEnabled,userType")
+          .resolve("./users?$top=999&$select=" + GRAPH_USER_FIELDS)
           .toURL();
 
       List<JSONObject> users = fetchAllEntitiesFromMsgGetEndpoint(usersUrl, token).stream().filter(u -> {
@@ -1055,7 +1071,7 @@ public class MsgApiUserStorageProviderFactory
 
       users.forEach(u -> {
         String userPrincipalName = u.getString("userPrincipalName");
-        usersMap.put(userPrincipalName, new MsgApiUser(userPrincipalName, u.getString("mail"), u.optString("givenName"),
+        usersMap.put(userPrincipalName, new MsgApiUser(u.optString("id"), userPrincipalName, u.getString("mail"), u.optString("givenName"),
             u.optString("surname"), u.optString("mobilePhone"), u.optBoolean("accountEnabled", false)));
       });
     }
